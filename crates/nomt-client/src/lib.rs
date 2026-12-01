@@ -40,6 +40,42 @@ pub enum ClientError {
     Timeout,
 }
 
+const MAX_NOMT_HTTP_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_bounded_bytes(mut resp: reqwest::Response) -> Result<Vec<u8>, ClientError> {
+    if let Some(len) = resp.content_length() {
+        if len > MAX_NOMT_HTTP_BYTES as u64 {
+            return Err(ClientError::Api(format!(
+                "NOMT response Content-Length {len} exceeds {MAX_NOMT_HTTP_BYTES} byte limit"
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > MAX_NOMT_HTTP_BYTES {
+            return Err(ClientError::Api(format!(
+                "NOMT response exceeded {MAX_NOMT_HTTP_BYTES} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, ClientError> {
+    let bytes = read_bounded_bytes(resp).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+async fn read_bounded_text(resp: reqwest::Response) -> String {
+    match read_bounded_bytes(resp).await {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(_) => String::new(),
+    }
+}
+
 /// NOMT HTTP client
 #[derive(Clone)]
 pub struct NomtClient {
@@ -151,9 +187,9 @@ impl NomtClient {
 
         if response.status().is_success() {
             // TAG: surface=blockchain owner=blockchain-team rule=BC-001
-            Ok(response.json().await?)
+            read_bounded_json(response).await
         } else {
-            let error_text = response.text().await.unwrap_or_default();
+            let error_text = read_bounded_text(response).await;
             Err(ClientError::Api(format!("Store failed: {error_text}")))
         }
     }
@@ -187,9 +223,9 @@ impl NomtClient {
         // TAG: surface=blockchain owner=blockchain-team rule=BC-001
 
         if response.status().is_success() {
-            Ok(response.json().await?)
+            read_bounded_json(response).await
         } else {
-            let error_text = response.text().await.unwrap_or_default();
+            let error_text = read_bounded_text(response).await;
             Err(ClientError::Api(format!("Verify failed: {error_text}")))
         }
     }
@@ -211,9 +247,9 @@ impl NomtClient {
         }
         let response = req_builder.send().await?;
         if response.status().is_success() {
-            Ok(response.json().await?)
+            read_bounded_json(response).await
         } else {
-            let error_text = response.text().await.unwrap_or_default();
+            let error_text = read_bounded_text(response).await;
             Err(ClientError::Api(format!(
                 "Sidecar verify failed: {error_text}"
             )))
@@ -237,9 +273,9 @@ impl NomtClient {
         }
         let response = req_builder.send().await?;
         if response.status().is_success() {
-            Ok(response.json().await?)
+            read_bounded_json(response).await
         } else {
-            let error_text = response.text().await.unwrap_or_default();
+            let error_text = read_bounded_text(response).await;
             Err(ClientError::Api(format!(
                 "Sidecar proof failed: {error_text}"
             )))
@@ -261,9 +297,9 @@ impl NomtClient {
         let response = req_builder.send().await?;
 
         if response.status().is_success() {
-            Ok(response.json().await?)
+            read_bounded_json(response).await
         } else {
-            let error_text = response.text().await.unwrap_or_default();
+            let error_text = read_bounded_text(response).await;
             Err(ClientError::Api(format!("Stats failed: {error_text}")))
         }
     }

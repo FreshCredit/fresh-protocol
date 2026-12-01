@@ -52,22 +52,30 @@ fn cors_layer() -> CorsLayer {
     // Allow specific origins based on environment
     // P1-SECURITY: Never use AllowOrigin::any() - even in development
     let allowed_origins = if std::env::var("PRODUCTION").is_ok() {
-        AllowOrigin::list([
-            "https://freshcredit.com".parse().unwrap(),
-            // TAG: surface=blockchain owner=blockchain-team rule=BC-001
-            "https://app.freshcredit.com".parse().unwrap(),
-            "https://testnet.freshcredit.com".parse().unwrap(),
-        ])
+        AllowOrigin::list(
+            [
+                "https://freshcredit.com",
+                // TAG: surface=blockchain owner=blockchain-team rule=BC-001
+                "https://app.freshcredit.com",
+                "https://testnet.freshcredit.com",
+            ]
+            .into_iter()
+            .filter_map(|s| s.parse().ok()),
+        )
     } else {
         // Development: restrict to known local origins
-        AllowOrigin::list([
-            "http://localhost:3000".parse().unwrap(),
-            "http://localhost:3001".parse().unwrap(),
-            "http://localhost:5173".parse().unwrap(),
-            "http://127.0.0.1:3000".parse().unwrap(),
-            "http://127.0.0.1:3001".parse().unwrap(),
-            "http://127.0.0.1:5173".parse().unwrap(),
-        ])
+        AllowOrigin::list(
+            [
+                "http://localhost:3000",
+                "http://localhost:3001",
+                "http://localhost:5173",
+                "http://127.0.0.1:3000",
+                "http://127.0.0.1:3001",
+                "http://127.0.0.1:5173",
+            ]
+            .into_iter()
+            .filter_map(|s| s.parse().ok()),
+        )
     };
 
     CorsLayer::new()

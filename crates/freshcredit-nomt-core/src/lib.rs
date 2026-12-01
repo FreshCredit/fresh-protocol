@@ -800,11 +800,9 @@ mod tests {
                     "failed odd/even inclusion for n={n}, idx={idx}, depth={}",
                     proof.depth()
                 );
-                assert!(
-                    !proof
-                        .verify_bound_leaf("ns:wrong", data, &root, Some(n))
-                        .unwrap()
-                );
+                assert!(!proof
+                    .verify_bound_leaf("ns:wrong", data, &root, Some(n))
+                    .unwrap());
             }
         }
     }

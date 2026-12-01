@@ -127,7 +127,7 @@ impl NomtClient {
             anyhow::bail!("NOMT store failed: {}", response.status());
         }
 
-        let result: NomtAnchorResult = response.json().await?;
+        let result: NomtAnchorResult = read_bounded_nomt_json(response).await?;
         let namespace = format!("{user_id}:{report_type}");
         let verified = result
             .proof
@@ -158,7 +158,7 @@ impl NomtClient {
             anyhow::bail!("NOMT get_proof failed: {}", response.status());
         }
 
-        let proof: NomtProof = response.json().await?;
+        let proof: NomtProof = read_bounded_nomt_json(response).await?;
         Ok(Some(proof))
     }
 
@@ -176,7 +176,7 @@ impl NomtClient {
             return Ok(false);
         }
 
-        let result: VerifyResponse = response.json().await?;
+        let result: VerifyResponse = read_bounded_nomt_json(response).await?;
         Ok(result.verified)
     }
 
@@ -191,6 +191,27 @@ impl NomtClient {
         (self.http_client.get(&url).send().await)
             .map_or_else(|_| Ok(false), |response| Ok(response.status().is_success()))
     }
+}
+
+async fn read_bounded_nomt_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> Result<T> {
+    const MAX_NOMT_RESP_BYTES: usize = 16 * 1024 * 1024;
+    if let Some(len) = response.content_length() {
+        if len > MAX_NOMT_RESP_BYTES as u64 {
+            anyhow::bail!(
+                "NOMT response Content-Length {len} exceeds {MAX_NOMT_RESP_BYTES} byte limit"
+            );
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > MAX_NOMT_RESP_BYTES {
+            anyhow::bail!("NOMT response exceeded {MAX_NOMT_RESP_BYTES} byte limit");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&buf)?)
 }
 
 #[cfg(test)]

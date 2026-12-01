@@ -65,7 +65,7 @@ pub struct ConnectionHealth {
 
 // TAG: surface=database owner=platform-team rule=DB-001
 /// Configuration for database connection
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectionConfig {
     /// Primary connection mode
     pub mode: ConnectionMode,
@@ -88,6 +88,21 @@ pub struct ConnectionConfig {
     pub timeout_secs: u64,
     /// Maximum retry attempts
     pub max_retries: u32,
+}
+
+impl std::fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionConfig")
+            .field("mode", &self.mode)
+            .field("remote_url", &self.remote_url)
+            .field("auth_token", &"[REDACTED]")
+            .field("local_path", &self.local_path)
+            .field("enable_fallback", &self.enable_fallback)
+            .field("sync_interval_secs", &self.sync_interval_secs)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_retries", &self.max_retries)
+            .finish_non_exhaustive()
+    }
 }
 
 // TAG: surface=database owner=platform-team rule=DB-001

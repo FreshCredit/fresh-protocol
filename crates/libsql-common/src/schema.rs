@@ -524,9 +524,7 @@ fn strip_sql_comments(sql: &str) -> Cow<'_, str> {
             i += 1;
         }
     }
-    Cow::Owned(
-        String::from_utf8(out).expect("replacing comments with ASCII spaces keeps UTF-8 valid"),
-    )
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Whether the statement already contains `IF NOT EXISTS`.

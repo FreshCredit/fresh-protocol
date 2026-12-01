@@ -413,7 +413,15 @@ pub async fn verify_hash_via_nomt(
     let response = req.send().await?;
 
     if response.status().is_success() {
-        let body: serde_json::Value = response.json().await?;
+        let mut resp = response;
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len().saturating_add(chunk.len()) > 4 * 1024 * 1024 {
+                anyhow::bail!("NOMT sidecar verify response exceeded 4 MiB limit");
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let body: serde_json::Value = serde_json::from_slice(&buf)?;
         if body
             .get("verified")
             .and_then(serde_json::Value::as_bool)

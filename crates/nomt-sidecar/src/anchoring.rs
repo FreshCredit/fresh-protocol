@@ -162,8 +162,15 @@ impl AnchoringService {
             .fetch_add(latency_ms, Ordering::Relaxed);
 
         match response {
-            Ok(resp) if resp.status().is_success() => {
-                let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            Ok(mut resp) if resp.status().is_success() => {
+                let mut buf = Vec::new();
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    if buf.len().saturating_add(chunk.len()) > 4 * 1024 * 1024 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                let body: serde_json::Value = serde_json::from_slice(&buf).unwrap_or_default();
 
                 // Reset counters
                 self.stores_since_anchor.store(0, Ordering::Relaxed);

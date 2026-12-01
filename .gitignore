@@ -3,3 +3,5 @@
 
 # p10-scan local build cache
 scripts/quality/p10-scan/target/
+.ais/
+

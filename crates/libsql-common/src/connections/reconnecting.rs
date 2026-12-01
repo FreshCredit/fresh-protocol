@@ -7,10 +7,23 @@
 //! existed independently in the staging, local, and cloud libSQL clients.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{RwLock, RwLockReadGuard};
 use tracing::{info, warn};
+
+const STREAM_IDLE_REFRESH_MS: u64 = 20_000;
+
+fn now_epoch_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis()),
+    )
+    .unwrap_or(u64::MAX)
+}
 
 /// Returns true when `err` indicates the server-side Hrana stream is gone and
 /// a fresh connection (new stream) is required before retrying.
@@ -42,6 +55,9 @@ pub struct ReconnectingConnection {
     /// such as the staging schema initialisers may hold read guards across
     /// awaits, which is why this is an async (`tokio`) lock.
     connection: RwLock<libsql::Connection>,
+    /// Last active epoch-ms timestamp used to avoid opening a fresh Hrana
+    /// stream on every query while still refreshing stale idle streams.
+    last_used_ms: AtomicU64,
 }
 
 impl ReconnectingConnection {
@@ -52,6 +68,7 @@ impl ReconnectingConnection {
         Self {
             database,
             connection: RwLock::new(connection),
+            last_used_ms: AtomicU64::new(now_epoch_ms()),
         }
     }
 
@@ -103,18 +120,20 @@ impl ReconnectingConnection {
     /// skipped when the async lock is momentarily contended.
     #[must_use]
     pub fn connection(&self) -> libsql::Connection {
-        if let Some(db) = self.database.as_ref() {
-            if let Ok(fresh) = db.connect() {
-                if let Ok(mut guard) = self.connection.try_write() {
-                    *guard = fresh.clone();
+        let now = now_epoch_ms();
+        let prev = self.last_used_ms.swap(now, Ordering::AcqRel);
+        if now.saturating_sub(prev) >= STREAM_IDLE_REFRESH_MS {
+            if let Some(db) = self.database.as_ref() {
+                if let Ok(fresh) = db.connect() {
+                    if let Ok(mut guard) = self.connection.try_write() {
+                        *guard = fresh.clone();
+                    }
+                    return fresh;
                 }
-                return fresh;
             }
         }
-        // Without a parent database we still avoid spinning indefinitely on single-thread runtimes:
-        // yield briefly across bounded attempts, then use block_in_place ONLY on multi-thread runtimes
-        // (calling block_in_place on current_thread panics per Tokio docs); on current_thread fall back
-        // to a short scoped thread read so we never panic or deadlock.
+        // Without a parent database (or while stream is active within idle TTL),
+        // return the cached connection without opening a new Hrana stream per query.
         for _ in 0..1024 {
             if let Ok(guard) = self.connection.try_read() {
                 return guard.clone();
@@ -130,7 +149,7 @@ impl ReconnectingConnection {
             std::thread::scope(|s| {
                 s.spawn(|| lock_ptr.blocking_read().clone())
                     .join()
-                    .expect("blocking_read helper thread")
+                    .unwrap_or_else(|_| self.connection.blocking_read().clone())
             })
         }
     }
@@ -151,6 +170,7 @@ impl ReconnectingConnection {
         // Re-apply connection-scoped SQLite busy_timeout after reconnect so WAL retries survive Hrana/local rebuilds
         let _ = fresh.execute_batch("PRAGMA busy_timeout = 5000;").await;
         *self.connection.write().await = fresh;
+        self.last_used_ms.store(now_epoch_ms(), Ordering::Release);
         info!("libSQL client reconnected after expired Hrana stream");
         Ok(())
     }
@@ -172,6 +192,7 @@ impl ReconnectingConnection {
         F: FnMut(libsql::Connection) -> Fut,
         Fut: Future<Output = libsql::Result<T>>,
     {
+        self.last_used_ms.store(now_epoch_ms(), Ordering::Release);
         match operation(self.current_connection().await).await {
             Err(e) if self.reconnectable() && is_hrana_stream_error(&e) => {
                 warn!("Hrana stream lost; reconnecting before retry: {e}");

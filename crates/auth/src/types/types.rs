@@ -136,7 +136,7 @@ pub struct JwtClaims {
 
 // TAG: surface=auth owner=security-team rule=RBAC-001
 /// SSO/OAuth authentication context
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SsoContext {
     /// Identity provider (e.g., "microsoft", "google")
     pub provider: String,
@@ -148,6 +148,21 @@ pub struct SsoContext {
     pub refresh_token: Option<String>,
     /// Token expiration
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl std::fmt::Debug for SsoContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsoContext")
+            .field("provider", &self.provider)
+            .field("provider_user_id", &self.provider_user_id)
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Verification status for Verified ID
@@ -166,7 +181,7 @@ pub enum VerificationStatus {
 }
 
 /// Authentication configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthConfig {
     /// JWT secret key
     pub jwt_secret: String,
@@ -182,4 +197,24 @@ pub struct AuthConfig {
     pub oauth_tenant_id: Option<String>,
     /// Allowed redirect URLs for OAuth
     pub allowed_redirect_urls: Vec<String>,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("jwt_secret", &"[REDACTED]")
+            .field("token_expiration_secs", &self.token_expiration_secs)
+            .field(
+                "refresh_token_expiration_secs",
+                &self.refresh_token_expiration_secs,
+            )
+            .field("oauth_client_id", &self.oauth_client_id)
+            .field(
+                "oauth_client_secret",
+                &self.oauth_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("oauth_tenant_id", &self.oauth_tenant_id)
+            .field("allowed_redirect_urls", &self.allowed_redirect_urls)
+            .finish()
+    }
 }
