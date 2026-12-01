@@ -80,6 +80,32 @@ impl<S: ResponseStore> IdempotencyLayer<S> {
         Self { store, config }
     }
 
+    fn validate_idempotency_key(raw: &axum::http::HeaderValue) -> Option<String> {
+        let s = raw.to_str().ok()?.trim();
+        if s.is_empty() || s.len() > 255 || !s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            return None;
+        }
+        Some(s.to_string())
+    }
+
+    fn extract_principal_scope(headers: &axum::http::HeaderMap) -> Vec<u8> {
+        if let Some(auth_hdr) = headers.get(axum::http::header::AUTHORIZATION) {
+            let mut v = b"auth:".to_vec();
+            v.extend_from_slice(auth_hdr.as_bytes());
+            v
+        } else if let Some(api_key) = headers.get("x-api-key") {
+            let mut v = b"apikey:".to_vec();
+            v.extend_from_slice(api_key.as_bytes());
+            v
+        } else if let Some(cookie) = headers.get(axum::http::header::COOKIE) {
+            let mut v = b"cookie:".to_vec();
+            v.extend_from_slice(cookie.as_bytes());
+            v
+        } else {
+            b"anon".to_vec()
+        }
+    }
+
     /// Middleware handler
     #[instrument(name = "idempotency_middleware", skip(self, req, next), fields(method = %req.method(), path = %req.uri().path()))]
     pub async fn handle(&self, req: Request, next: Next) -> Response {
@@ -89,49 +115,36 @@ impl<S: ResponseStore> IdempotencyLayer<S> {
             return next.run(req).await;
         }
 
-        // Extract idempotency key from header
-        let idempotency_key = req
-            .headers()
-            .get(&self.config.header_name)
-            .and_then(|v| v.to_str().ok())
-            .map(std::string::ToString::to_string);
-
-        // Check if idempotency key is required
-        if self.config.required && idempotency_key.is_none() {
-            warn!("Idempotency key required but not provided");
-            return (
-                StatusCode::BAD_REQUEST,
-                "Idempotency-Key header is required for this endpoint",
-            )
-                .into_response();
-        }
-
-        // If no idempotency key provided (and not required), proceed normally
-        // TAG: surface=security owner=platform-team rule=GENERAL-001
-        let Some(key) = idempotency_key else {
-            return next.run(req).await;
+        // Extract and strictly validate idempotency key (reject malformed/non-UTF8/empty headers)
+        let key = match req.headers().get(&self.config.header_name) {
+            None => {
+                if self.config.required {
+                    warn!("Idempotency key required but not provided");
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        "Idempotency-Key header is required for this endpoint",
+                    )
+                        .into_response();
+                }
+                return next.run(req).await;
+            }
+            Some(raw) => match Self::validate_idempotency_key(raw) {
+                Some(valid) => valid,
+                None => {
+                    warn!("Malformed Idempotency-Key header rejected");
+                    return (StatusCode::BAD_REQUEST, "Invalid Idempotency-Key header")
+                        .into_response();
+                }
+            },
         };
 
-        // Extract principal/credential scope so Idempotency-Keys can NEVER leak across users
-        let principal_scope = if let Some(auth_hdr) = req
-            .headers()
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        {
-            format!("auth:{auth_hdr}")
-        } else if let Some(api_key) = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) {
-            format!("apikey:{api_key}")
-        } else if let Some(cookie) = req
-            .headers()
-            .get(axum::http::header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-        {
-            format!("cookie:{cookie}")
-        } else {
-            "anon".to_string()
-        };
-
+        let principal_scope = Self::extract_principal_scope(req.headers());
         let uri_path = req.uri().path().to_string();
+        let uri_target = req
+            .uri()
+            .path_and_query()
+            .map_or(uri_path.as_str(), axum::http::uri::PathAndQuery::as_str)
+            .to_string();
         let (parts, req_body) = req.into_parts();
         let req_bytes = match http_body_util::Limited::new(req_body, self.config.max_body_size)
             .collect()
@@ -153,7 +166,7 @@ impl<S: ResponseStore> IdempotencyLayer<S> {
         let (scoped_key, request_hash) = {
             use sha2::{Digest, Sha256};
             let mut ks = Sha256::new();
-            ks.update(principal_scope.as_bytes());
+            ks.update(&principal_scope);
             ks.update(b"\x00");
             ks.update(method.as_str().as_bytes());
             ks.update(b"\x00");
@@ -164,7 +177,7 @@ impl<S: ResponseStore> IdempotencyLayer<S> {
             let mut rf = Sha256::new();
             rf.update(method.as_str().as_bytes());
             rf.update(b"\x00");
-            rf.update(uri_path.as_bytes());
+            rf.update(uri_target.as_bytes());
             rf.update(b"\x00");
             rf.update(&req_bytes);
             (hex::encode(ks.finalize()), hex::encode(rf.finalize()))
@@ -198,7 +211,14 @@ impl<S: ResponseStore> IdempotencyLayer<S> {
             }
             Ok(LookupOutcome::Conflict) => {
                 warn!("Concurrent request with same idempotency key");
-                StatusCode::CONFLICT.into_response()
+                let retry_after =
+                    HeaderValue::from_str(&self.config.stale_seconds.clamp(1, 3600).to_string())
+                        .unwrap_or_else(|_| HeaderValue::from_static("5"));
+                (
+                    StatusCode::CONFLICT,
+                    [(axum::http::header::RETRY_AFTER, retry_after)],
+                )
+                    .into_response()
             }
             Ok(LookupOutcome::Proceed) => {
                 // Process the request
@@ -535,6 +555,9 @@ mod tests {
         barrier.wait().await;
         let resp_2 = app.clone().oneshot(req_2).await.unwrap();
         assert_eq!(resp_2.status(), StatusCode::CONFLICT);
+        assert!(resp_2
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER));
         let resp_1 = h1.await.unwrap();
         assert_eq!(resp_1.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
@@ -573,6 +596,71 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn test_idempotency_query_string_mismatch_and_invalid_key_rejected() {
+        use axum::{routing::post, Router};
+        use tower::ServiceExt;
+
+        let layer = Arc::new(IdempotencyLayer::new(IdempotencyConfig::new(
+            std::time::Duration::from_secs(60),
+        )));
+        let app = Router::new()
+            .route("/items", post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(move |req, next| {
+                let l = Arc::clone(&layer);
+                async move { l.handle(req, next).await }
+            }));
+
+        // Empty and non-UTF8 keys must fail closed (400), never bypass idempotency
+        let bad_empty = Request::builder()
+            .method("POST")
+            .uri("/items")
+            .header("Idempotency-Key", "   ")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(bad_empty).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let bad_non_utf8 = Request::builder()
+            .method("POST")
+            .uri("/items")
+            .header(
+                "Idempotency-Key",
+                HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+            )
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(bad_non_utf8).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // RFC 9651 sf-string with spaces is valid; distinct query strings must reject with 422
+        let ok_q1 = Request::builder()
+            .method("POST")
+            .uri("/items?id=1")
+            .header("Idempotency-Key", "\"order 123\"")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(ok_q1).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let diff_q2 = Request::builder()
+            .method("POST")
+            .uri("/items?id=2")
+            .header("Idempotency-Key", "\"order 123\"")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(diff_q2).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
     // TAG: surface=security owner=platform-team rule=GENERAL-001
 }

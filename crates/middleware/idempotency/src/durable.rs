@@ -131,7 +131,9 @@ impl DurableIdempotencyStore {
         let conn = db
             .connect()
             .map_err(|e| DurableIdempotencyError::Store(e.to_string()))?;
-        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;").await;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .await
+            .map_err(|e| DurableIdempotencyError::Store(e.to_string()))?;
         let conn = Arc::new(conn);
 
         conn.execute_batch(CREATE_TABLE_DDL)

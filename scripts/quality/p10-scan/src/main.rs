@@ -115,7 +115,10 @@ fn main() {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            fs::write(&p, &doc).expect("write json");
+            if let Err(e) = fs::write(&p, &doc) {
+                eprintln!("P10 SCAN: failed to write {}: {}", p.display(), e);
+                std::process::exit(2);
+            }
             eprintln!("wrote {}", p.display());
         }
         None => println!("{}", doc),
