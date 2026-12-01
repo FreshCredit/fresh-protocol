@@ -15,48 +15,17 @@ use tracing::info;
 /// Returns an error if the operation fails.
 pub async fn initialize_webhook_tables(conn: &Connection) -> Result<()> {
     info!("[ARCH-007] Initializing webhook tables");
-    // Create webhook_events table
+    // Single-source DDL shared with notifications.rs so schema initialization order cannot drift
     freshcredit_libsql_common::schema::ensure_table_ddl(
         conn,
-        "CREATE TABLE IF NOT EXISTS webhook_events (
-            id TEXT PRIMARY KEY,
-            user_id TEXT,
-            provider TEXT NOT NULL,
-            event_type TEXT NOT NULL,
-            event_id TEXT UNIQUE,
-            payload TEXT NOT NULL,
-            status TEXT DEFAULT 'pending',
-            processed_at DATETIME,
-            error_message TEXT,
-            retry_count INTEGER DEFAULT 0,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )",
+        super::notifications::WEBHOOK_EVENTS_TABLE_DDL,
     )
     .await?;
 
     // TAG: surface=database owner=platform-team rule=DB-001
-    // Create notifications table. This initializer runs before
-    // initialize_notification_tables (core group precedes business group), so
-    // this definition MUST stay identical to notifications.rs — otherwise the
-    // IF NOT EXISTS here wins and per-user cloud databases end up missing
-    // metadata/updated_at, breaking the browser sync push.
     freshcredit_libsql_common::schema::ensure_table_ddl(
         conn,
-        "CREATE TABLE IF NOT EXISTS notifications (
-            id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            notification_type TEXT NOT NULL,
-            title TEXT NOT NULL,
-            message TEXT,
-            read_status INTEGER DEFAULT 0,
-            action_url TEXT,
-            metadata TEXT,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            expires_at DATETIME,
-            FOREIGN KEY (user_id) REFERENCES user_profile (id) ON DELETE CASCADE
-        )",
+        super::notifications::NOTIFICATIONS_TABLE_DDL,
     )
     .await?;
 
@@ -82,9 +51,26 @@ pub async fn initialize_webhook_tables(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_webhook_tables_module_exists() {
-        // Module structure test - verifies the module compiles correctly
-        let _ = 1 + 1; // Compile-time verification
+    use super::*;
+
+    #[tokio::test]
+    async fn test_webhook_tables_initialize_in_memory() {
+        let db = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("in-memory db");
+        let conn = db.connect().expect("connect");
+        initialize_webhook_tables(&conn)
+            .await
+            .expect("initialize_webhook_tables");
+        let mut rows = conn
+            .query(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('webhook_events','notifications')",
+                (),
+            )
+            .await
+            .expect("query");
+        let row = rows.next().await.expect("next").expect("row");
+        assert_eq!(row.get::<i64>(0).expect("count"), 2);
     }
 }

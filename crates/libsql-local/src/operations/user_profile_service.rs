@@ -265,10 +265,19 @@ impl LocalClient {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_user_profile_service_trait_exists() {
-        // Compile-time check that UserProfileService trait is properly defined
-        // Actual tests would require a database connection
-        let _ = std::option::Option::<i32>::None;
+    use super::*;
+
+    #[tokio::test]
+    async fn test_user_profile_service_exists_in_memory() {
+        let client = LocalClient::new_in_memory()
+            .await
+            .expect("in-memory client");
+        crate::schema::initialize_core_tables(&client.connection())
+            .await
+            .expect("core tables");
+        let found = UserProfileService::exists(&client, "nonexistent-user")
+            .await
+            .expect("exists check");
+        assert!(!found);
     }
 }

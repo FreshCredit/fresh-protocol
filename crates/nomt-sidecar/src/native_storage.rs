@@ -38,6 +38,8 @@ pub struct NativeNomtStorage {
     sha256_aliases: RwLock<HashMap<String, String>>,
     /// Latest RFC 6962 Merkle root aligned with `freshcredit-nomt-core`
     rfc6962_root: RwLock<String>,
+    /// Serializes atomic metadata persistence writes across concurrent store() calls
+    persist_lock: tokio::sync::Mutex<()>,
     /// Ready flag
     ready: bool,
 }
@@ -91,11 +93,32 @@ impl NativeNomtStorage {
         let metadata_file = path.join("metadata_index.json");
         let metadata: BTreeMap<String, HashMetadata> = if metadata_file.exists() {
             let file_clone = metadata_file.clone();
-            (tokio::task::spawn_blocking(move || std::fs::read_to_string(&file_clone)).await?)
-                .map_or_else(
-                    |_| BTreeMap::new(),
-                    |content| serde_json::from_str(&content).unwrap_or_default(),
-                )
+            let raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(&file_clone))
+                .await?
+                .map_err(|e| anyhow::anyhow!("Failed to read {}: {e}", metadata_file.display()))?;
+            match serde_json::from_str(&raw) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    let backup = metadata_file.with_extension("json.corrupt");
+                    let _ = std::fs::copy(&metadata_file, &backup);
+                    if std::env::var("NOMT_ALLOW_CORRUPT_RECOVERY")
+                        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    {
+                        tracing::warn!(
+                            error = %e,
+                            backup = %backup.display(),
+                            "Corrupt native NOMT metadata backed up; starting fresh due to NOMT_ALLOW_CORRUPT_RECOVERY=1"
+                        );
+                        BTreeMap::new()
+                    } else {
+                        anyhow::bail!(
+                            "Refusing to wipe corrupt native NOMT metadata at {} (backed up to {}): {e}",
+                            metadata_file.display(),
+                            backup.display()
+                        );
+                    }
+                }
+            }
         } else {
             BTreeMap::new()
             // TAG: surface=blockchain owner=blockchain-team rule=BC-001
@@ -113,18 +136,34 @@ impl NativeNomtStorage {
             metadata: RwLock::new(metadata),
             sha256_aliases: RwLock::new(HashMap::new()),
             rfc6962_root: RwLock::new(initial_root),
+            persist_lock: tokio::sync::Mutex::new(()),
             ready: true,
         })
     }
 
-    /// Persist metadata index to disk
+    /// Persist metadata index to disk atomically (serialized + tmp + fsync + rename)
     async fn persist_metadata(&self) -> anyhow::Result<()> {
-        let metadata = self.metadata.read().await;
-        let content = serde_json::to_string_pretty(&*metadata)?;
+        let _persist_guard = self.persist_lock.lock().await;
+        let content = {
+            let metadata = self.metadata.read().await;
+            serde_json::to_string_pretty(&*metadata)?
+        };
         let metadata_file = self.data_dir.join("metadata_index.json");
-        // P1-PERF: Wrap blocking I/O in spawn_blocking
-        let file_clone = metadata_file.clone();
-        tokio::task::spawn_blocking(move || std::fs::write(&file_clone, content)).await??;
+        let tmp_file = self.data_dir.join("metadata_index.json.tmp");
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_file)?;
+            file.write_all(content.as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+            std::fs::rename(&tmp_file, &metadata_file)?;
+            Ok(())
+        })
+        .await??;
         Ok(())
     }
 

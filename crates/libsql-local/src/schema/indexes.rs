@@ -352,8 +352,26 @@ pub async fn initialize_all_indexes(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_indexes_module_compiles() {
-        let _ = 1 + 1; // Compile-time verification
+    use super::*;
+
+    #[tokio::test]
+    async fn test_all_indexes_initialize_in_memory() {
+        let db = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("in-memory db");
+        let conn = db.connect().expect("connect");
+        super::super::initialize_all_schema_tables_no_seed(&conn)
+            .await
+            .expect("schema tables");
+        initialize_all_indexes(&conn)
+            .await
+            .expect("initialize_all_indexes");
+        let mut rows = conn
+            .query("SELECT count(*) FROM sqlite_master WHERE type='index'", ())
+            .await
+            .expect("query");
+        let row = rows.next().await.expect("next").expect("row");
+        assert!(row.get::<i64>(0).expect("count") >= 10);
     }
 }

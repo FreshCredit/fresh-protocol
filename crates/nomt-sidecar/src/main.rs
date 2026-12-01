@@ -394,23 +394,29 @@ async fn main() -> anyhow::Result<()> {
         req: axum::extract::Request,
         next: axum::middleware::Next,
     ) -> Result<axum::response::Response, axum::http::StatusCode> {
-        if let Ok(expected) = std::env::var("NOMT_SIDECAR_API_KEY") {
-            if !expected.is_empty() {
-                use sha2::{Digest, Sha256};
-                let provided = req
-                    .headers()
-                    .get("x-api-key")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let a: [u8; 32] = Sha256::digest(provided.as_bytes()).into();
-                let b: [u8; 32] = Sha256::digest(expected.as_bytes()).into();
-                let diff = a
-                    .iter()
-                    .zip(b.iter())
-                    .fold(0u8, |acc, (x, y)| acc | (x ^ y));
-                if diff != 0 {
-                    return Err(axum::http::StatusCode::UNAUTHORIZED);
-                }
+        let require_key = std::env::var("NOMT_REQUIRE_API_KEY")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let expected_opt = std::env::var("NOMT_SIDECAR_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty());
+        if require_key && expected_opt.is_none() {
+            return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if let Some(expected) = expected_opt {
+            use sha2::{Digest, Sha256};
+            let provided = req
+                .headers()
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let a: [u8; 32] = Sha256::digest(provided.as_bytes()).into();
+            let b: [u8; 32] = Sha256::digest(expected.as_bytes()).into();
+            let diff = a
+                .iter()
+                .zip(b.iter())
+                .fold(0u8, |acc, (x, y)| acc | (x ^ y));
+            if diff != 0 {
+                return Err(axum::http::StatusCode::UNAUTHORIZED);
             }
         }
         Ok(next.run(req).await)
@@ -433,6 +439,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/stats", get(get_stats))
         .route("/anchoring/stats", get(get_anchoring_stats))
         .merge(write_routes)
+        .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             10 * 1024 * 1024,
         ))
@@ -568,6 +575,7 @@ mod tests {
 
         let secret = "sidecar-pii-guard-key".to_string();
         let secret_for_route = secret.clone();
+        let state_for_unconfigured_check = state.clone();
 
         let app = Router::new()
             .route("/store", post(crate::handlers::store_report))
@@ -638,6 +646,20 @@ mod tests {
             .unwrap();
         assert_eq!(auth_verify.user_id.as_deref(), Some("sensitive-user-123"));
         assert_eq!(auth_verify.report_type.as_deref(), Some("CreditReport"));
+
+        // When NOMT_SIDECAR_API_KEY is unset (expected = None), verify_hash_with_key must still redact PII
+        let unconfigured = crate::handlers::verify_hash_with_key(
+            state_for_unconfigured_check,
+            None,
+            &HeaderMap::new(),
+            &stored.hash,
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(unconfigured.exists);
+        assert!(unconfigured.user_id.is_none());
+        assert!(unconfigured.report_type.is_none());
     }
     // TAG: surface=blockchain owner=blockchain-team rule=BC-001
 }

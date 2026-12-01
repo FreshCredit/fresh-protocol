@@ -719,10 +719,29 @@ pub async fn initialize_core_indexes(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_core_tables_module_exists() {
-        // Module structure test - verifies the module compiles correctly
-        // Async function signatures are verified at compile time when the module is used
-        let _ = 1 + 1; // Compile-time verification
+    use super::*;
+
+    #[tokio::test]
+    async fn test_core_tables_and_indexes_initialize_in_memory() {
+        let db = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("in-memory db");
+        let conn = db.connect().expect("connect");
+        initialize_core_tables(&conn)
+            .await
+            .expect("initialize_core_tables");
+        initialize_core_indexes(&conn)
+            .await
+            .expect("initialize_core_indexes");
+        let mut rows = conn
+            .query(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='user_profile'",
+                (),
+            )
+            .await
+            .expect("query");
+        let row = rows.next().await.expect("next").expect("row");
+        assert_eq!(row.get::<i64>(0).expect("count"), 1);
     }
 }

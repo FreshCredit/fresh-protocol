@@ -147,7 +147,7 @@ pub(crate) async fn verify_hash_with_key(
                 .fold(0u8, |acc, (x, y)| acc | (x ^ y))
                 == 0
         }
-        None => true,
+        None => false,
     };
 
     let mut storage = state.storage.write().await;

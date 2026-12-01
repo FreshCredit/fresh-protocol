@@ -381,16 +381,52 @@ impl BulletinClient {
                 .send()
                 .await
             {
-                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                    Ok(bytes) => return Ok(bytes.to_vec()),
-                    Err(e) => {
+                Ok(mut resp) if resp.status().is_success() => {
+                    const MAX_BULLETIN_BYTES: usize = 16 * 1024 * 1024;
+                    if resp
+                        .content_length()
+                        .is_some_and(|n| n > MAX_BULLETIN_BYTES as u64)
+                    {
+                        warn!("Bulletin gateway {} response exceeds 16 MiB cap", gateway);
+                        last_error = Some(anyhow::anyhow!(
+                            "Gateway {} response exceeds {} bytes cap",
+                            gateway,
+                            MAX_BULLETIN_BYTES
+                        ));
+                        continue;
+                    }
+                    let mut buf = Vec::new();
+                    let mut read_err = None;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                if buf.len().saturating_add(chunk.len()) > MAX_BULLETIN_BYTES {
+                                    read_err = Some(anyhow::anyhow!(
+                                        "Gateway {} streamed response exceeds {} bytes cap",
+                                        gateway,
+                                        MAX_BULLETIN_BYTES
+                                    ));
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk);
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                read_err = Some(e.into());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = read_err {
                         warn!(
                             "Bulletin gateway {} returned unreadable body: {}",
                             gateway, e
                         );
-                        last_error = Some(e.into());
+                        last_error = Some(e);
+                    } else {
+                        return Ok(buf);
                     }
-                },
+                }
                 Ok(resp) => {
                     warn!(
                         "Bulletin gateway {} returned status {} for CID {}",

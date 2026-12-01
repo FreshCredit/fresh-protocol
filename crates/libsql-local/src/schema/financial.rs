@@ -157,9 +157,26 @@ pub async fn initialize_financial_tables(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_financial_tables_module_exists() {
-        // Module structure test - verifies the module compiles correctly
-        let _ = 1 + 1; // Compile-time verification
+    use super::*;
+
+    #[tokio::test]
+    async fn test_financial_tables_initialize_in_memory() {
+        let db = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("in-memory db");
+        let conn = db.connect().expect("connect");
+        initialize_financial_tables(&conn)
+            .await
+            .expect("initialize_financial_tables");
+        let mut rows = conn
+            .query(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='accounts'",
+                (),
+            )
+            .await
+            .expect("query");
+        let row = rows.next().await.expect("next").expect("row");
+        assert_eq!(row.get::<i64>(0).expect("count"), 1);
     }
 }

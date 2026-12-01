@@ -151,8 +151,23 @@ pub async fn initialize_linkedin_tables(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_linkedin_module_compiles() {
-        let _ = 1 + 1; // Compile-time verification
+    use super::*;
+
+    #[tokio::test]
+    async fn test_linkedin_tables_initialize_in_memory() {
+        let db = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("in-memory db");
+        let conn = db.connect().expect("connect");
+        initialize_linkedin_tables(&conn)
+            .await
+            .expect("initialize_linkedin_tables");
+        let mut rows = conn
+            .query("SELECT count(*) FROM sqlite_master WHERE type='table'", ())
+            .await
+            .expect("query");
+        let row = rows.next().await.expect("next").expect("row");
+        assert!(row.get::<i64>(0).expect("count") >= 1);
     }
 }
