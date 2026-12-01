@@ -212,15 +212,20 @@ pub fn create_app(state: AppState) -> Router {
         ));
 
     // Combine all routes with global middleware
-    Router::new()
+    let router = Router::new()
         .merge(public_routes)
         .merge(protected_routes)
-        .merge(metrics_routes)
+        .merge(metrics_routes);
+    let router = if let Some(rl) = build_rate_limit_layer() {
+        router.layer(rl)
+    } else {
+        router
+    };
+    router
         // Global middleware (applied to all routes)
         // Note: Layers are applied right-to-left, so order matters:
         // Request: trace -> body_limit -> security_headers -> cors -> rate_limit -> handler
         // Response: handler -> rate_limit -> cors -> security_headers -> body_limit -> trace
-        .layer(build_rate_limit_layer())
         .layer(build_cors_layer())
         // Security headers (applied individually to avoid type complexity)
         .layer(SetResponseHeaderLayer::if_not_present(

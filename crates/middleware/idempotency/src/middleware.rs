@@ -133,16 +133,22 @@ impl<S: ResponseStore> IdempotencyLayer<S> {
 
         let uri_path = req.uri().path().to_string();
         let (parts, req_body) = req.into_parts();
-        let req_bytes = match req_body.collect().await {
+        let req_bytes = match http_body_util::Limited::new(req_body, self.config.max_body_size)
+            .collect()
+            .await
+        {
             Ok(collected) => collected.to_bytes(),
             Err(e) => {
+                if e.downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some()
+                {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "Request body too large")
+                        .into_response();
+                }
                 warn!("Failed to read request body for idempotency check: {e}");
                 return (StatusCode::BAD_REQUEST, "Invalid request body").into_response();
             }
         };
-        if req_bytes.len() > self.config.max_body_size {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "Request body too large").into_response();
-        }
 
         let (scoped_key, request_hash) = {
             use sha2::{Digest, Sha256};
@@ -240,8 +246,8 @@ impl<S: ResponseStore> IdempotencyLayer<S> {
     ) -> Result<StoredResponse, IdempotencyError> {
         let (parts, body) = response.into_parts();
 
-        // Collect the body
-        let body_bytes = body
+        // Collect the response body within configured max_body_size cap
+        let body_bytes = http_body_util::Limited::new(body, self.config.max_body_size)
             .collect()
             .await
             .map_err(|e| IdempotencyError::SerializationError(e.to_string()))?
@@ -543,6 +549,30 @@ mod tests {
         let resp_3 = app.oneshot(req_3).await.unwrap();
         assert_eq!(resp_3.status(), StatusCode::OK);
         assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_idempotency_middleware_rejects_oversized_body_with_413() {
+        use axum::{routing::post, Router};
+        use tower::ServiceExt;
+
+        let cfg = IdempotencyConfig::new(std::time::Duration::from_secs(60)).with_max_body_size(16);
+        let layer = Arc::new(IdempotencyLayer::new(cfg));
+        let app = Router::new()
+            .route("/write", post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(move |req, next| {
+                let l = Arc::clone(&layer);
+                async move { l.handle(req, next).await }
+            }));
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/write")
+            .header("Idempotency-Key", "big-1")
+            .body(Body::from(vec![b'x'; 64]))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
     // TAG: surface=security owner=platform-team rule=GENERAL-001
 }

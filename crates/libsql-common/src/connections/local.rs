@@ -37,9 +37,8 @@ pub struct LocalConnection {
 impl LocalConnection {
     async fn open_tuned_conn(&self) -> anyhow::Result<libsql::Connection> {
         let conn = self.db.connect()?;
-        let _ = conn
-            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
-            .await;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .await?;
         Ok(conn)
     }
 
@@ -54,6 +53,9 @@ impl LocalConnection {
     /// Returns an error if the operation fails.
     pub async fn connect(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let db = libsql::Builder::new_local(path.as_ref()).build().await?;
+        let conn = db.connect()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .await?;
         Ok(Self::new(db))
     }
 
@@ -63,6 +65,9 @@ impl LocalConnection {
     /// Returns an error if the operation fails.
     pub async fn in_memory() -> anyhow::Result<Self> {
         let db = libsql::Builder::new_local(":memory:").build().await?;
+        let conn = db.connect()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .await?;
         Ok(Self::new(db))
     }
 
@@ -95,7 +100,7 @@ impl DatabaseConnection for LocalConnection {
     #[allow(clippy::cast_possible_truncation)]
     async fn health_check(&self) -> anyhow::Result<ConnectionHealth> {
         let start = Instant::now();
-        let conn = self.db.connect()?;
+        let conn = self.open_tuned_conn().await?;
 
         // TAG: surface=database owner=platform-team rule=GENERAL-001
         match conn.query("SELECT 1", ()).await {

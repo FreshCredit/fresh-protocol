@@ -13,8 +13,8 @@ impl NomtStorage {
             hash_index: self.hash_index.clone(),
             sha256_aliases: self.sha256_aliases.clone(),
             current_root: hex::encode(self.current_root),
-            total_hashes: self.total_hashes.load(Ordering::Relaxed),
-            total_bytes: self.total_bytes.load(Ordering::Relaxed),
+            total_hashes: self.total_hashes.load(Ordering::Acquire),
+            total_bytes: self.total_bytes.load(Ordering::Acquire),
         };
 
         let lock_file = self.data_dir.join("nomt_state.lock");
@@ -93,8 +93,8 @@ impl NomtStorage {
             .and_then(|b| <[u8; 32]>::try_from(b).ok())
             .unwrap_or([0u8; 32]);
         self.total_hashes
-            .store(state.total_hashes, Ordering::Relaxed);
-        self.total_bytes.store(state.total_bytes, Ordering::Relaxed);
+            .store(state.total_hashes, Ordering::Release);
+        self.total_bytes.store(state.total_bytes, Ordering::Release);
 
         debug!(hashes = state.total_hashes, "Reloaded NOMT state from disk");
         Ok(())
@@ -109,8 +109,8 @@ impl NomtStorage {
             hash_index: self.hash_index.clone(),
             sha256_aliases: self.sha256_aliases.clone(),
             current_root: hex::encode(self.current_root),
-            total_hashes: self.total_hashes.load(Ordering::Relaxed),
-            total_bytes: self.total_bytes.load(Ordering::Relaxed),
+            total_hashes: self.total_hashes.load(Ordering::Acquire),
+            total_bytes: self.total_bytes.load(Ordering::Acquire),
         };
 
         tokio::task::spawn_blocking(move || {
@@ -225,8 +225,8 @@ impl NomtStorage {
                 .and_then(|b| <[u8; 32]>::try_from(b).ok())
                 .unwrap_or([0u8; 32]);
             self.total_hashes
-                .store(state.total_hashes, Ordering::Relaxed);
-            self.total_bytes.store(state.total_bytes, Ordering::Relaxed);
+                .store(state.total_hashes, Ordering::Release);
+            self.total_bytes.store(state.total_bytes, Ordering::Release);
 
             debug!(hashes = state.total_hashes, "Reloaded NOMT state from disk");
         }

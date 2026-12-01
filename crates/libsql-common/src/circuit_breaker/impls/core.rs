@@ -72,9 +72,9 @@ impl CircuitBreakerConnection {
         let inner = self.inner_state.read().await;
         let mut stats = inner.stats.clone();
         stats.state = inner.state;
-        stats.successes = self.total_successes.load(Ordering::Relaxed);
-        stats.failures = self.total_failures.load(Ordering::Relaxed);
-        stats.rejected = self.total_rejected.load(Ordering::Relaxed);
+        stats.successes = self.total_successes.load(Ordering::Acquire);
+        stats.failures = self.total_failures.load(Ordering::Acquire);
+        stats.rejected = self.total_rejected.load(Ordering::Acquire);
         stats.consecutive_failures = inner.consecutive_failures;
         stats.consecutive_successes = inner.consecutive_successes;
         stats.half_open_calls = inner.half_open_calls;
@@ -146,7 +146,7 @@ impl CircuitBreakerConnection {
                                 "Circuit breaker OPEN - rejecting call ({}s until retry)",
                                 remaining.as_secs()
                             );
-                            self.total_rejected.fetch_add(1, Ordering::Relaxed);
+                            self.total_rejected.fetch_add(1, Ordering::AcqRel);
                             Err(CircuitBreakerError::CircuitOpen)
                             // TAG: surface=database owner=platform-team rule=DB-001
                         }
@@ -161,7 +161,7 @@ impl CircuitBreakerConnection {
                 } else {
                     // Too many concurrent test calls
                     debug!("Circuit breaker HALF_OPEN - too many test calls");
-                    self.total_rejected.fetch_add(1, Ordering::Relaxed);
+                    self.total_rejected.fetch_add(1, Ordering::AcqRel);
                     Err(CircuitBreakerError::CircuitHalfOpenLimit)
                 }
             }
@@ -171,7 +171,7 @@ impl CircuitBreakerConnection {
     /// Record a successful call
     async fn record_success(&self) {
         let mut inner = self.inner_state.write().await;
-        self.total_successes.fetch_add(1, Ordering::Relaxed);
+        self.total_successes.fetch_add(1, Ordering::AcqRel);
 
         match inner.state {
             CircuitBreakerState::Closed => {
@@ -204,7 +204,7 @@ impl CircuitBreakerConnection {
     /// Record a failed call
     async fn record_failure(&self) {
         let mut inner = self.inner_state.write().await;
-        self.total_failures.fetch_add(1, Ordering::Relaxed);
+        self.total_failures.fetch_add(1, Ordering::AcqRel);
 
         match inner.state {
             CircuitBreakerState::Closed => {

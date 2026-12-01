@@ -48,9 +48,8 @@ pub struct ReplicaConnection {
 impl ReplicaConnection {
     async fn open_tuned_conn(&self) -> anyhow::Result<libsql::Connection> {
         let conn = self.db.connect()?;
-        let _ = conn
-            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
-            .await;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .await?;
         Ok(conn)
     }
 
@@ -89,6 +88,10 @@ impl ReplicaConnection {
         )
         .build()
         .await?;
+
+        let conn = db.connect()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .await?;
 
         // Initial sync
         db.sync().await?;

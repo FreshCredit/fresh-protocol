@@ -136,9 +136,9 @@ impl NomtStorage {
             .entry(sha256_alias)
             .or_insert_with(|| hash.clone());
         if inserted_new {
-            self.total_hashes.fetch_add(1, Ordering::Relaxed);
+            self.total_hashes.fetch_add(1, Ordering::AcqRel);
             self.total_bytes
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
+                .fetch_add(data.len() as u64, Ordering::AcqRel);
         }
 
         let ordered_leaves: Vec<String> = self.hash_index.keys().cloned().collect();
@@ -244,8 +244,8 @@ impl NomtStorage {
             self.hash_index.values().map(|m| &m.user_id).collect();
 
         serde_json::json!({
-            "total_hashes": self.total_hashes.load(Ordering::Relaxed),
-            "total_data_bytes": self.total_bytes.load(Ordering::Relaxed),
+            "total_hashes": self.total_hashes.load(Ordering::Acquire),
+            "total_data_bytes": self.total_bytes.load(Ordering::Acquire),
             "current_root": hex::encode(self.current_root),
             "unique_users": unique_users.len(),
             "ready": self.ready
@@ -278,8 +278,8 @@ impl NomtStorage {
              # HELP nomt_ready Storage ready status\n\
              # TYPE nomt_ready gauge\n\
              nomt_ready {}\n",
-            self.total_hashes.load(Ordering::Relaxed),
-            self.total_bytes.load(Ordering::Relaxed),
+            self.total_hashes.load(Ordering::Acquire),
+            self.total_bytes.load(Ordering::Acquire),
             unique_users.len(),
             i32::from(self.ready)
         )

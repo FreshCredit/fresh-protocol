@@ -89,18 +89,9 @@ impl BusinessDayCalendar {
     ) -> chrono::DateTime<chrono::Utc> {
         let start_date = start.date_naive();
         let result_date = self.add_business_days(start_date, days);
-
-        // Preserve the time component
-        // Safe: 0,0,0 is always a valid time; Utc is unambiguous timezone
-        start
-            .with_timezone(&chrono::Utc)
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .expect("midnight is always valid")
-            .and_local_timezone(chrono::Utc)
-            .single()
-            .expect("UTC is unambiguous")
-            + chrono::Duration::days((result_date - start_date).num_days())
+        let midnight = chrono::NaiveTime::MIN;
+        let naive_dt = result_date.and_time(midnight);
+        chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive_dt, chrono::Utc)
     }
 
     /// Calculate business days between two dates

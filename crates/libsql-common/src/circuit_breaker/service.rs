@@ -158,31 +158,31 @@ impl CircuitBreakerMetrics {
     }
 
     pub(crate) fn record_allowed(&self) {
-        self.requests_allowed.fetch_add(1, Ordering::Relaxed);
+        self.requests_allowed.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn record_rejected(&self) {
-        self.requests_rejected.fetch_add(1, Ordering::Relaxed);
+        self.requests_rejected.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn record_success(&self) {
-        self.responses_success.fetch_add(1, Ordering::Relaxed);
+        self.responses_success.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn record_failure(&self) {
-        self.responses_failure.fetch_add(1, Ordering::Relaxed);
+        self.responses_failure.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn record_opened(&self) {
-        self.circuit_opened.fetch_add(1, Ordering::Relaxed);
+        self.circuit_opened.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn record_closed(&self) {
-        self.circuit_closed.fetch_add(1, Ordering::Relaxed);
+        self.circuit_closed.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn record_half_opened(&self) {
-        self.circuit_half_opened.fetch_add(1, Ordering::Relaxed);
+        self.circuit_half_opened.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -454,19 +454,19 @@ impl CircuitBreaker {
                 CircuitState::HalfOpen => 2,
             },
             self.name,
-            metrics.requests_allowed.load(Ordering::Relaxed),
+            metrics.requests_allowed.load(Ordering::Acquire),
             self.name,
-            metrics.requests_rejected.load(Ordering::Relaxed),
+            metrics.requests_rejected.load(Ordering::Acquire),
             self.name,
-            metrics.responses_success.load(Ordering::Relaxed),
+            metrics.responses_success.load(Ordering::Acquire),
             self.name,
-            metrics.responses_failure.load(Ordering::Relaxed),
+            metrics.responses_failure.load(Ordering::Acquire),
             self.name,
-            metrics.circuit_opened.load(Ordering::Relaxed),
+            metrics.circuit_opened.load(Ordering::Acquire),
             self.name,
-            metrics.circuit_closed.load(Ordering::Relaxed),
+            metrics.circuit_closed.load(Ordering::Acquire),
             self.name,
-            metrics.circuit_half_opened.load(Ordering::Relaxed),
+            metrics.circuit_half_opened.load(Ordering::Acquire),
         )
     }
 

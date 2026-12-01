@@ -367,10 +367,9 @@ impl Consistency {
             // one shared connection keeps in-memory databases consistent.
             let _ = self.conn.set(conn);
         }
-        Ok(self
-            .conn
-            .get()
-            .expect("connection initialized above or by a concurrent caller"))
+        self.conn.get().ok_or_else(|| {
+            Error::Store("connection initialized above or by a concurrent caller".to_string())
+        })
     }
 }
 

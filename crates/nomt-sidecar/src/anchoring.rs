@@ -94,7 +94,7 @@ impl AnchoringService {
             return false;
         }
 
-        let count = self.stores_since_anchor.fetch_add(1, Ordering::Relaxed) + 1;
+        let count = self.stores_since_anchor.fetch_add(1, Ordering::AcqRel) + 1;
 
         // Check if we should anchor based on store count
         if count >= self.config.anchor_interval_stores {
@@ -132,7 +132,7 @@ impl AnchoringService {
         }
 
         // Track metrics
-        self.metrics.total_attempts.fetch_add(1, Ordering::Relaxed);
+        self.metrics.total_attempts.fetch_add(1, Ordering::AcqRel);
         let start = std::time::Instant::now();
 
         info!(root = %current_root, "Anchoring NOMT root to Substrate");
@@ -159,7 +159,7 @@ impl AnchoringService {
         let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.metrics
             .total_latency_ms
-            .fetch_add(latency_ms, Ordering::Relaxed);
+            .fetch_add(latency_ms, Ordering::AcqRel);
 
         match response {
             Ok(mut resp) if resp.status().is_success() => {
@@ -173,7 +173,7 @@ impl AnchoringService {
                 let body: serde_json::Value = serde_json::from_slice(&buf).unwrap_or_default();
 
                 // Reset counters
-                self.stores_since_anchor.store(0, Ordering::Relaxed);
+                self.stores_since_anchor.store(0, Ordering::Release);
                 *self.last_anchor_time.write().await = std::time::Instant::now();
                 *self.last_anchored_root.write().await = Some(current_root.to_string());
 
@@ -181,7 +181,7 @@ impl AnchoringService {
                 // Track success
                 self.metrics
                     .successful_anchors
-                    .fetch_add(1, Ordering::Relaxed);
+                    .fetch_add(1, Ordering::AcqRel);
 
                 info!(
                     root = %current_root,
@@ -210,7 +210,7 @@ impl AnchoringService {
                     err_buf.extend_from_slice(&chunk);
                 }
                 let body = String::from_utf8_lossy(&err_buf).into_owned();
-                self.metrics.failed_anchors.fetch_add(1, Ordering::Relaxed);
+                self.metrics.failed_anchors.fetch_add(1, Ordering::AcqRel);
                 warn!(status = %status, body = %body, "Failed to anchor root");
                 // TAG: surface=blockchain owner=blockchain-team rule=BC-001
                 Ok(AnchorResult {
@@ -221,7 +221,7 @@ impl AnchoringService {
                 })
             }
             Err(e) => {
-                self.metrics.failed_anchors.fetch_add(1, Ordering::Relaxed);
+                self.metrics.failed_anchors.fetch_add(1, Ordering::AcqRel);
                 error!(error = %e, "Network error during anchoring");
                 Ok(AnchorResult {
                     success: false,
@@ -246,7 +246,7 @@ impl AnchoringService {
 
         serde_json::json!({
             "enabled": self.config.enabled,
-            "stores_since_anchor": self.stores_since_anchor.load(Ordering::Relaxed),
+            "stores_since_anchor": self.stores_since_anchor.load(Ordering::Acquire),
             "anchor_interval_stores": self.config.anchor_interval_stores,
             "anchor_interval_seconds": self.config.anchor_interval_seconds,
             "last_anchored_root": last_root,
@@ -256,16 +256,16 @@ impl AnchoringService {
 
     /// Get Prometheus-formatted metrics for anchoring
     pub fn get_prometheus_metrics(&self) -> String {
-        let total_attempts = self.metrics.total_attempts.load(Ordering::Relaxed);
-        let successful = self.metrics.successful_anchors.load(Ordering::Relaxed);
-        let failed = self.metrics.failed_anchors.load(Ordering::Relaxed);
-        let total_latency = self.metrics.total_latency_ms.load(Ordering::Relaxed);
+        let total_attempts = self.metrics.total_attempts.load(Ordering::Acquire);
+        let successful = self.metrics.successful_anchors.load(Ordering::Acquire);
+        let failed = self.metrics.failed_anchors.load(Ordering::Acquire);
+        let total_latency = self.metrics.total_latency_ms.load(Ordering::Acquire);
         let avg_latency = if total_attempts > 0 {
             total_latency / total_attempts
         } else {
             0
         };
-        let stores_pending = self.stores_since_anchor.load(Ordering::Relaxed);
+        let stores_pending = self.stores_since_anchor.load(Ordering::Acquire);
         let enabled = i32::from(self.config.enabled);
 
         // TAG: surface=blockchain owner=blockchain-team rule=BC-001

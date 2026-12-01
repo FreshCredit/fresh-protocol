@@ -247,7 +247,7 @@ impl std::fmt::Debug for TokenEncryptor {
 impl Clone for TokenEncryptor {
     fn clone(&self) -> Self {
         Self {
-            cipher: Aes256Gcm::new_from_slice(&self.key).expect("Key already validated"),
+            cipher: Aes256Gcm::new((&self.key).into()),
             key: self.key,
         }
     }

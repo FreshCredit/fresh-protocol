@@ -94,12 +94,11 @@ impl RetryStrategy for ExponentialBackoff {
             return None;
         }
 
-        // Calculate exponential delay: initial_delay * 2^attempt
         let base_delay = u64::try_from(self.initial_delay.as_millis())
-            .expect("initial delay fits in u64")
-            .saturating_mul(2u64.pow(attempt));
-        let capped_delay = base_delay
-            .min(u64::try_from(self.max_delay.as_millis()).expect("max delay fits in u64"));
+            .unwrap_or(u64::MAX)
+            .saturating_mul(2u64.saturating_pow(attempt));
+        let capped_delay =
+            base_delay.min(u64::try_from(self.max_delay.as_millis()).unwrap_or(u64::MAX));
 
         // Add jitter to prevent thundering herd
         #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
@@ -109,12 +108,11 @@ impl RetryStrategy for ExponentialBackoff {
         let jitter = rng.gen_range(-jitter_range..=jitter_range);
         let final_delay = u64::try_from(
             i64::try_from(capped_delay)
-                // TAG: surface=api owner=platform-team rule=API-001
-                .expect("capped delay fits in i64")
+                .unwrap_or(i64::MAX)
                 .saturating_add(jitter)
                 .max(0),
         )
-        .expect("jittered delay is non-negative");
+        .unwrap_or(0);
 
         Some(Duration::from_millis(final_delay))
     }

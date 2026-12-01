@@ -149,10 +149,9 @@ fn find_migrations_dir(migrations_dir: Option<String>) -> Result<PathBuf> {
         .parent()
         .is_some_and(|p| p.join("migrations").exists())
     {
-        return Ok(current
-            .parent()
-            .expect("parent checked above")
-            .join("migrations"));
+        if let Some(parent) = current.parent() {
+            return Ok(parent.join("migrations"));
+        }
     }
 
     // TAG: surface=database owner=platform-team rule=DB-001

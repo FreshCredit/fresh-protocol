@@ -21,8 +21,8 @@
 //! See `docs/application/planning/global-clock-plan.md` for the full roadmap.
 
 use chrono::{DateTime, Utc};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use rand::RngCore;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::clock::{Clock, TimeSource};
@@ -242,12 +242,9 @@ pub enum NtpError {
 /// by each NTP sample. This lets the clock steer smoothly rather than jump.
 #[derive(Debug)]
 pub struct NtpGlobalClock {
-    /// Microsecond offset applied to `Utc::now()` to produce NTP-synchronized
-    /// wall time. Positive means our host clock is behind NTP; negative means
-    /// ahead.
-    offset_us: AtomicI64,
-    /// Estimated uncertainty in microseconds.
-    uncertainty_us: AtomicI64,
+    /// Coupled `(offset_us, uncertainty_us)` updated atomically so readers never tear
+    /// an offset from one NTP sample against the uncertainty bound of another.
+    sample_state: RwLock<(i64, i64)>,
     server: String,
     sync_interval: Duration,
     /// Tolerance beyond which a persistent NTP offset is considered clock skew
@@ -289,8 +286,7 @@ impl NtpGlobalClock {
     ) -> Result<Arc<Self>, NtpError> {
         let skew_tolerance = skew_tolerance.unwrap_or(DEFAULT_SKEW_TOLERANCE);
         let clock = Arc::new(Self {
-            offset_us: AtomicI64::new(0),
-            uncertainty_us: AtomicI64::new(0),
+            sample_state: RwLock::new((0, 0)),
             server: server.to_string(),
             sync_interval: DEFAULT_NTP_SYNC_INTERVAL,
             skew_tolerance,
@@ -314,8 +310,9 @@ impl NtpGlobalClock {
             .as_micros()
             .try_into()
             .unwrap_or(i64::MAX);
-        self.offset_us.store(offset_us, Ordering::Relaxed);
-        self.uncertainty_us.store(uncertainty_us, Ordering::Relaxed);
+        if let Ok(mut guard) = self.sample_state.write() {
+            *guard = (offset_us, uncertainty_us);
+        }
 
         let offset_abs = Duration::from_micros(offset_us.unsigned_abs());
         if offset_abs > self.skew_tolerance {
@@ -338,9 +335,12 @@ impl NtpGlobalClock {
         let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
         socket.connect(&self.server).await?;
 
-        // NTP v4 client packet: first byte = 0x1B (LI=0, VN=4, mode=3 client).
+        // NTP v4 client packet: first byte = 0x23 (LI=0, VN=4, mode=3 client), plus random 64-bit Transmit Timestamp nonce.
         let mut request = [0u8; 48];
-        request[0] = 0x1B;
+        request[0] = 0x23;
+        let mut xmt_nonce = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut xmt_nonce);
+        request[40..48].copy_from_slice(&xmt_nonce);
         socket.send(&request).await?;
 
         let mut response = [0u8; 48];
@@ -352,11 +352,19 @@ impl NtpGlobalClock {
             return Err(NtpError::InvalidTimestamp);
         }
 
-        // Stratum in byte 1: 0 = unspecified/kiss-o'-death, 1 = primary,
-        // >=2 = secondary.
-        let stratum = response[1];
-        if stratum == 0 {
+        // RFC 5905 §7.3: reject LI=3 (unsynchronized), non-server Mode (!= 4),
+        // Stratum 0 (kiss-o'-death) or >= 16 (unsynchronized/reserved), and mismatched Origin Timestamp nonce.
+        let li = (response[0] >> 6) & 0x03;
+        let mode = response[0] & 0x07;
+        if li == 3 || mode != 4 {
             return Err(NtpError::Unsynchronized);
+        }
+        let stratum = response[1];
+        if stratum == 0 || stratum >= 16 {
+            return Err(NtpError::Unsynchronized);
+        }
+        if response[24..32] != xmt_nonce {
+            return Err(NtpError::InvalidTimestamp);
         }
 
         let t3 = Instant::now();
@@ -416,11 +424,11 @@ impl NtpGlobalClock {
     }
 
     fn current_offset_us(&self) -> i64 {
-        self.offset_us.load(Ordering::Relaxed)
+        self.sample_state.read().map(|g| g.0).unwrap_or(0)
     }
 
     fn current_uncertainty(&self) -> Option<Duration> {
-        let us = self.uncertainty_us.load(Ordering::Relaxed);
+        let us = self.sample_state.read().map(|g| g.1).unwrap_or(0);
         u64::try_from(us)
             .ok()
             .filter(|&us| us > 0)
@@ -449,13 +457,18 @@ impl Clock for NtpGlobalClock {
 
 impl GlobalClock for NtpGlobalClock {
     fn snapshot(&self) -> Timestamp {
-        let wall_utc = self.now();
+        let (off_us, unc_us) = self.sample_state.read().map(|g| *g).unwrap_or((0, 0));
+        let wall_utc = Utc::now() + chrono::Duration::microseconds(off_us);
         let monotonic = self.monotonic_now();
+        let uncertainty = u64::try_from(unc_us)
+            .ok()
+            .filter(|&us| us > 0)
+            .map(Duration::from_micros);
         Timestamp {
             wall_utc,
             monotonic,
             source: TimeSource::Ntp,
-            uncertainty: self.uncertainty(),
+            uncertainty,
         }
     }
 }
@@ -573,5 +586,49 @@ mod tests {
     fn test_ntp_error_sample_rejected_display() {
         let err = NtpError::SampleRejected(chrono::Duration::seconds(120));
         assert!(err.to_string().contains("NTP sample rejected"));
+    }
+
+    #[tokio::test]
+    async fn test_ntp_rfc5905_nonce_echo_and_stratum_validation() {
+        async fn spawn_mock_ntp(mode_tag: &'static str) -> String {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = sock.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut req = [0u8; 48];
+                if let Ok((_, peer)) = sock.recv_from(&mut req).await {
+                    let mut resp = [0u8; 48];
+                    resp[0] = 0x24; // LI=0, VN=4, Mode=4 (server)
+                    resp[1] = if mode_tag == "bad_stratum" { 16 } else { 2 };
+                    if mode_tag == "bad_org" {
+                        resp[24..32].copy_from_slice(&[0xAA; 8]);
+                    } else {
+                        resp[24..32].copy_from_slice(&req[40..48]);
+                    }
+                    let now_ntp_sec =
+                        (Utc::now().timestamp() as u64 + u64::from(NTP_UNIX_OFFSET_SECONDS)) as u32;
+                    resp[40..44].copy_from_slice(&now_ntp_sec.to_be_bytes());
+                    let _ = sock.send_to(&resp, peer).await;
+                }
+            });
+            addr.to_string()
+        }
+
+        let valid_addr = spawn_mock_ntp("valid").await;
+        let clk = NtpGlobalClock::with_server(&valid_addr)
+            .await
+            .expect("valid ntp echo");
+        assert!(clk.snapshot().uncertainty.is_some());
+
+        let bad_org_addr = spawn_mock_ntp("bad_org").await;
+        assert!(matches!(
+            NtpGlobalClock::with_server(&bad_org_addr).await,
+            Err(NtpError::InvalidTimestamp)
+        ));
+
+        let bad_stratum_addr = spawn_mock_ntp("bad_stratum").await;
+        assert!(matches!(
+            NtpGlobalClock::with_server(&bad_stratum_addr).await,
+            Err(NtpError::Unsynchronized)
+        ));
     }
 }

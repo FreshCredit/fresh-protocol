@@ -88,7 +88,7 @@ impl PeerSyncService {
         let client = Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
-            .expect("Failed to create HTTP client");
+            .unwrap_or_else(|_| Client::new());
 
         Self {
             config,

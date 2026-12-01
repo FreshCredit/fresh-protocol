@@ -225,17 +225,22 @@ pub async fn optional_auth_middleware(
 /// P0-BEST-PRACTICES: Handles graceful shutdown for Cloud Run and Kubernetes
 pub async fn shutdown_signal() {
     let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            warn!("failed to install Ctrl+C handler: {e}");
+        }
     };
 
     #[cfg(unix)]
     let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install signal handler")
-            .recv()
-            .await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                warn!("failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
     };
 
     #[cfg(not(unix))]
@@ -340,19 +345,18 @@ impl KeyExtractor for TrustedClientIpExtractor {
 ///
 /// Limits requests to `RATE_LIMIT_REQUESTS` per `RATE_LIMIT_WINDOW_SECS` per IP
 pub fn build_rate_limit_layer(
-) -> GovernorLayer<TrustedClientIpExtractor, StateInformationMiddleware> {
-    let config = std::sync::Arc::new(
-        GovernorConfigBuilder::default()
-            .per_second(1)
-            .burst_size(u32::try_from(RATE_LIMIT_REQUESTS).unwrap_or(u32::MAX))
-            .use_headers() // Enable X-RateLimit headers
-            .key_extractor(TrustedClientIpExtractor) // Use rightmost proxy-attested client IP
-            .finish()
-            .expect("valid governor config"),
-    );
+) -> Option<GovernorLayer<TrustedClientIpExtractor, StateInformationMiddleware>> {
+    let config = GovernorConfigBuilder::default()
+        .per_second(1)
+        .burst_size(u32::try_from(RATE_LIMIT_REQUESTS).unwrap_or(u32::MAX))
+        .use_headers() // Enable X-RateLimit headers
+        .key_extractor(TrustedClientIpExtractor) // Use rightmost proxy-attested client IP
+        .finish()?;
 
     // TAG: surface=blockchain owner=platform-team rule=GENERAL-001
-    GovernorLayer { config }
+    Some(GovernorLayer {
+        config: std::sync::Arc::new(config),
+    })
 }
 
 /// Store report data in the NOMT sidecar at anchor time (fire-and-forget) so

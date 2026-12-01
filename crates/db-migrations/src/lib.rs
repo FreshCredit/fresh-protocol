@@ -410,7 +410,9 @@ fn tokenize_sql(sql: &str) -> Vec<&str> {
         match quote {
             Some(q) => {
                 if c == q {
-                    tokens.push(&sql[start.unwrap()..=i]);
+                    if let Some(s) = start {
+                        tokens.push(&sql[s..=i]);
+                    }
                     quote = None;
                     start = None;
                 }
@@ -425,7 +427,7 @@ fn tokenize_sql(sql: &str) -> Vec<&str> {
                     if let Some(s) = start {
                         tokens.push(&sql[s..i]);
                     }
-                    quote = Some(c);
+                    quote = Some(if c == '[' { ']' } else { c });
                     start = Some(i);
                 } else {
                     start.get_or_insert(i);
