@@ -46,6 +46,14 @@ pub struct ReplicaConnection {
 }
 
 impl ReplicaConnection {
+    async fn open_tuned_conn(&self) -> anyhow::Result<libsql::Connection> {
+        let conn = self.db.connect()?;
+        let _ = conn
+            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .await;
+        Ok(conn)
+    }
+
     /// Create a new replica connection
     pub fn new(db: Database, sync_interval_secs: Option<u64>) -> Self {
         let conn = Self {
@@ -156,13 +164,13 @@ impl ReplicaConnection {
 impl DatabaseConnection for ReplicaConnection {
     async fn query(&self, sql: &str, params: Vec<libsql::Value>) -> anyhow::Result<libsql::Rows> {
         // Reads are served from local replica (low latency)
-        let conn = self.db.connect()?;
+        let conn = self.open_tuned_conn().await?;
         Ok(conn.query(sql, params).await?)
     }
 
     async fn execute(&self, sql: &str, params: Vec<libsql::Value>) -> anyhow::Result<u64> {
         // Writes go to remote and sync back
-        let conn = self.db.connect()?;
+        let conn = self.open_tuned_conn().await?;
         let result = conn.execute(sql, params).await?;
 
         // Trigger sync after write for consistency
@@ -178,7 +186,7 @@ impl DatabaseConnection for ReplicaConnection {
     }
 
     async fn execute_batch(&self, sql: &str) -> anyhow::Result<()> {
-        let conn = self.db.connect()?;
+        let conn = self.open_tuned_conn().await?;
         let _ = conn.execute_batch(sql).await?;
 
         // Sync after batch

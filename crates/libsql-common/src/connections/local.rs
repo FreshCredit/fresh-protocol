@@ -37,7 +37,9 @@ pub struct LocalConnection {
 impl LocalConnection {
     async fn open_tuned_conn(&self) -> anyhow::Result<libsql::Connection> {
         let conn = self.db.connect()?;
-        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;").await;
+        let _ = conn
+            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .await;
         Ok(conn)
     }
 

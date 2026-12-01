@@ -200,9 +200,16 @@ impl AnchoringService {
                         .map(String::from),
                 })
             }
-            Ok(resp) => {
+            Ok(mut resp) => {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let mut err_buf = Vec::new();
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    if err_buf.len().saturating_add(chunk.len()) > 64 * 1024 {
+                        break;
+                    }
+                    err_buf.extend_from_slice(&chunk);
+                }
+                let body = String::from_utf8_lossy(&err_buf).into_owned();
                 self.metrics.failed_anchors.fetch_add(1, Ordering::Relaxed);
                 warn!(status = %status, body = %body, "Failed to anchor root");
                 // TAG: surface=blockchain owner=blockchain-team rule=BC-001
