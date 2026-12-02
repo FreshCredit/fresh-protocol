@@ -349,6 +349,28 @@ impl Consistency {
         Ok(())
     }
 
+    /// Release the named lease ONLY if both `holder` and `epoch` still match `token`.
+    ///
+    /// Prevents a stalled prior holder (`epoch = 1`) from clearing a newer lease
+    /// (`epoch = 2`) re-acquired by the same `holder` identifier after TTL expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the platform database is unreachable.
+    pub async fn release_fenced_lease(&self, token: &FencingToken) -> Result<bool, Error> {
+        let updated = self
+            .connection()
+            .await?
+            .execute(
+                "UPDATE job_leases SET expires_at = 0
+                 WHERE name = ?1 AND holder = ?2 AND epoch = ?3",
+                libsql::params![token.name.as_str(), token.holder.as_str(), token.epoch],
+            )
+            .await
+            .map_err(|e| Error::Store(format!("release fenced lease {}: {e}", token.name)))?;
+        Ok(updated > 0)
+    }
+
     /// Connection accessor for the public async operations; establishes the
     /// connection lazily on first use, idempotently ensuring the `job_leases`
     /// table exists (defensive mirror of migration 022) before any lease
@@ -359,8 +381,9 @@ impl Consistency {
                 .db
                 .connect()
                 .map_err(|e| Error::Store(format!("connect to platform database: {e}")))?;
-            // Configure WAL + 5s busy_timeout so concurrent BEGIN IMMEDIATE transactions wait instead of failing SQLITE_BUSY
-            let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;").await;
+            conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+                .await
+                .map_err(|e| Error::Store(format!("configure platform database pragmas: {e}")))?;
             ensure_table(&conn, "job_leases", JOB_LEASES_DDL).await?;
             // If another task initialized concurrently, keep the existing
             // connection; `libsql::Connection` handles are cheap to clone but
@@ -419,7 +442,9 @@ pub async fn run_outbox_relay(
     let conn = db
         .connect()
         .map_err(|e| Error::Store(format!("outbox relay connect: {e}")))?;
-    let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;").await;
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+        .await
+        .map_err(|e| Error::Store(format!("outbox relay pragmas: {e}")))?;
     // Self-initialize before the first poll: if the migration runner has not
     // reached version 022, create the outbox table (+ partial index) instead
     // of failing the first SELECT. Log at info when created, debug otherwise.
@@ -581,8 +606,11 @@ where
         return Ok(None);
     };
     job(token.clone()).await?;
-    if let Err(e) = consistency.release_lease(name, holder).await {
-        tracing::warn!("failed to release lease {name} held by {holder}: {e}");
+    if let Err(e) = consistency.release_fenced_lease(&token).await {
+        tracing::warn!(
+            "failed to release fenced lease {name} (epoch={}) held by {holder}: {e}",
+            token.epoch
+        );
     }
     Ok(Some(token))
 }
@@ -1236,5 +1264,42 @@ mod tests {
             .validate_fencing(&token)
             .await
             .expect("validate released token"));
+    }
+
+    #[tokio::test]
+    async fn release_fenced_lease_never_clears_newer_epoch_for_same_holder() {
+        let consistency = consistency_with_schema().await;
+        let t1 = consistency
+            .claim_lease("job.fence", "pod-0", Duration::from_millis(20))
+            .await
+            .expect("claim t1")
+            .expect("t1 granted");
+        assert_eq!(t1.epoch, 1);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let t2 = consistency
+            .claim_lease("job.fence", "pod-0", Duration::from_secs(60))
+            .await
+            .expect("claim t2")
+            .expect("t2 granted");
+        assert_eq!(t2.epoch, 2);
+
+        // Stale epoch=1 release by the same holder name MUST be a no-op
+        let released_old = consistency
+            .release_fenced_lease(&t1)
+            .await
+            .expect("fenced release t1");
+        assert!(!released_old);
+        assert!(
+            consistency
+                .validate_fencing(&t2)
+                .await
+                .expect("validate t2"),
+            "live epoch=2 lease must survive stale epoch=1 release"
+        );
+        assert!(consistency
+            .release_fenced_lease(&t2)
+            .await
+            .expect("fenced release t2"));
     }
 }
