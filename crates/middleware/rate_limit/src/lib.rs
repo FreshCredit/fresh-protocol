@@ -27,12 +27,14 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+mod ip_extract;
 pub mod limiter;
 pub mod middleware;
 /// Operation-specific rate limiting (token bucket).
 pub mod operation;
 
 pub use config::{RateLimitConfig, RateLimitTier};
+pub use ip_extract::RateLimitSubject;
 pub use limiter::{RateLimitError, RateLimitResult, RateLimiter};
 pub use middleware::RateLimitLayer;
 pub use operation::{

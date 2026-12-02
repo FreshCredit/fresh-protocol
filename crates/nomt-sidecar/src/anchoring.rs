@@ -76,9 +76,15 @@ pub struct AnchoringService {
 impl AnchoringService {
     /// Create a new anchoring service
     pub fn new(config: AnchoringConfig) -> Self {
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             config,
-            http_client: reqwest::Client::new(),
+            http_client,
             stores_since_anchor: AtomicU64::new(0),
             last_anchored_root: RwLock::new(None),
             last_anchor_time: RwLock::new(std::time::Instant::now()),

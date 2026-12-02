@@ -283,7 +283,7 @@ fn build_merkle_proof_for_root(
     expected_root: &str,
 ) -> Option<NomtProof> {
     let proof = build_merkle_proof(ordered_leaves, target_hash)?;
-    if proof.root != expected_root {
+    if !proof.root.eq_ignore_ascii_case(expected_root) {
         return None;
     }
     Some(proof)

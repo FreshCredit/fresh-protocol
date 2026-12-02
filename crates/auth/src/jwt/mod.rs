@@ -32,6 +32,57 @@ impl std::fmt::Debug for JwtManager {
 }
 
 impl JwtManager {
+    /// Create a new JWT manager with a secret key and explicit issuer/audience.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthConfigError::WeakJwtSecret`] if `secret.len() < 32` or
+    /// `issuer`/`audience` are empty.
+    pub fn with_issuer_and_audience(
+        secret: impl AsRef<[u8]>,
+        issuer: impl Into<String>,
+        audience: impl Into<String>,
+    ) -> Result<Self, crate::types::AuthConfigError> {
+        let secret = secret.as_ref();
+        if secret.len() < 32 {
+            return Err(crate::types::AuthConfigError::WeakJwtSecret);
+        }
+        let issuer = issuer.into();
+        let audience = audience.into();
+        if issuer.trim().is_empty() || audience.trim().is_empty() {
+            return Err(crate::types::AuthConfigError::WeakJwtSecret);
+        }
+
+        let encoding_key = EncodingKey::from_secret(secret);
+        let decoding_key = DecodingKey::from_secret(secret);
+
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.set_issuer(&[&issuer]);
+        validation.set_audience(&[&audience]);
+        // P1-SECURITY: Enforce nbf, exp, sub, iss, aud (note: jsonwebtoken ignores "iat" in required_spec_claims)
+        validation.validate_nbf = true;
+        validation.validate_aud = true;
+        validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
+        validation.leeway = 60; // 60 seconds clock skew tolerance
+
+        Ok(Self {
+            encoding_key,
+            decoding_key,
+            validation,
+            issuer,
+            audience,
+        })
+    }
+
+    /// Non-panicking constructor using default protocol issuer/audience.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthConfigError::WeakJwtSecret`] if `secret.len() < 32`.
+    pub fn try_new(secret: impl AsRef<[u8]>) -> Result<Self, crate::types::AuthConfigError> {
+        Self::with_issuer_and_audience(secret, "freshcredit", "freshcredit-api")
+    }
+
     /// Create a new JWT manager with a secret key
     ///
     /// # Arguments
@@ -58,24 +109,9 @@ impl JwtManager {
             secret.len()
         );
 
-        let encoding_key = EncodingKey::from_secret(secret);
-        let decoding_key = DecodingKey::from_secret(secret);
-
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_issuer(&["freshcredit"]);
-        validation.set_audience(&["freshcredit-api"]);
-        // P1-SECURITY: Enforce nbf, exp, sub, iss, aud (note: jsonwebtoken ignores "iat" in required_spec_claims)
-        validation.validate_nbf = true;
-        validation.validate_aud = true;
-        validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
-        validation.leeway = 60; // 60 seconds clock skew tolerance
-
-        Self {
-            encoding_key,
-            decoding_key,
-            validation,
-            issuer: "freshcredit".to_string(),
-            audience: "freshcredit-api".to_string(),
+        match Self::try_new(secret) {
+            Ok(mgr) => mgr,
+            Err(e) => panic!("invalid JwtManager config: {e}"),
         }
     }
 
@@ -150,17 +186,24 @@ impl JwtManager {
         self.validate_token(token)
     }
 
-    /// Extract bearer token from Authorization header
+    /// Extract bearer token from Authorization header (RFC 9110 §11.1 case-insensitive scheme).
     ///
     /// # Arguments
     /// * `auth_header` - Full Authorization header value (e.g., "Bearer eyJ...")
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// Returns [`AuthError::InvalidTokenFormat`] if the scheme is not `Bearer` or the token is empty.
     pub fn extract_bearer_token(auth_header: &str) -> Result<&str, AuthError> {
-        auth_header
-            .strip_prefix("Bearer ")
-            .map_or(Err(AuthError::InvalidTokenFormat), |token| Ok(token.trim()))
+        let trimmed = auth_header.trim_start();
+        let prefix = trimmed.get(..7).ok_or(AuthError::InvalidTokenFormat)?;
+        if !prefix.eq_ignore_ascii_case("bearer ") {
+            return Err(AuthError::InvalidTokenFormat);
+        }
+        let token = trimmed[7..].trim();
+        if token.is_empty() {
+            return Err(AuthError::InvalidTokenFormat);
+        }
+        Ok(token)
     }
 
     /// Check if a token is expired without full validation
@@ -339,9 +382,29 @@ mod tests {
             JwtManager::extract_bearer_token(""),
             Err(AuthError::InvalidTokenFormat)
         ));
-        // "Bearer " extracts to empty string, which is technically a valid format
-        // The empty token will fail validation later
-        assert_eq!(JwtManager::extract_bearer_token("Bearer ").unwrap(), "");
+        // RFC 6750 §2.1 requires >= 1 b68token char; empty or whitespace-only Bearer must fail
+        assert!(matches!(
+            JwtManager::extract_bearer_token("Bearer "),
+            Err(AuthError::InvalidTokenFormat)
+        ));
+        assert!(matches!(
+            JwtManager::extract_bearer_token("Bearer   "),
+            Err(AuthError::InvalidTokenFormat)
+        ));
+        // RFC 9110 §11.1 auth scheme names are case-insensitive
+        assert_eq!(
+            JwtManager::extract_bearer_token("bearer eyJ.test.token").unwrap(),
+            "eyJ.test.token"
+        );
+        // Configurable issuer/audience constructor
+        let custom = JwtManager::with_issuer_and_audience(
+            "custom-secret-key-at-least-32-bytes!",
+            "custom-iss",
+            "custom-aud",
+        )
+        .unwrap();
+        assert_eq!(custom.issuer, "custom-iss");
+        assert_eq!(custom.audience, "custom-aud");
     }
 
     // TAG: surface=auth owner=security-team rule=RBAC-001

@@ -32,7 +32,8 @@ pub struct AuthenticatedUser {
     pub postal_code: Option<String>,
     /// Country
     pub country: Option<String>,
-    /// Microsoft Entra ID (OID)
+    /// Microsoft Entra ID (OID, optional for generic OIDC deployments)
+    #[serde(default)]
     pub entra_id: String,
     /// Verified ID credential ID (if applicable)
     pub verified_id_credential_id: Option<String>,
@@ -120,8 +121,8 @@ pub struct JwtClaims {
     pub iss: String,
     /// Audience
     pub aud: String,
-    /// Entra ID
-    #[serde(rename = "entra_id")]
+    /// Entra ID (optional for generic OIDC deployments)
+    #[serde(rename = "entra_id", default)]
     pub entra_id: String,
     /// Verified ID credential ID (optional)
     #[serde(

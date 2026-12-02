@@ -337,6 +337,54 @@ fn build_peer_sync_config(http_port: &str) -> (PeerSyncConfig, bool, String) {
     (config, peer_sync_enabled, pod_name)
 }
 
+/// Constant-time API key check for sidecar write/sync endpoints.
+/// Fails closed (503) when `NOMT_REQUIRE_API_KEY`, `PRODUCTION`, `ENVIRONMENT=production`,
+/// or `PEER_SYNC_ENABLED` is enabled without `NOMT_SIDECAR_API_KEY`.
+pub(crate) fn verify_sidecar_write_auth(
+    headers: &axum::http::HeaderMap,
+    require_key: bool,
+    expected_opt: Option<&str>,
+) -> Result<(), axum::http::StatusCode> {
+    let expected_clean = expected_opt.filter(|s| !s.is_empty());
+    if require_key && expected_clean.is_none() {
+        return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if let Some(expected) = expected_clean {
+        use sha2::{Digest, Sha256};
+        let provided = headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let a: [u8; 32] = Sha256::digest(provided.as_bytes()).into();
+        let b: [u8; 32] = Sha256::digest(expected.as_bytes()).into();
+        let diff = a
+            .iter()
+            .zip(b.iter())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y));
+        if diff != 0 {
+            return Err(axum::http::StatusCode::UNAUTHORIZED);
+        }
+    }
+    Ok(())
+}
+
+async fn sidecar_auth_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, axum::http::StatusCode> {
+    let env_truthy =
+        |k: &str| std::env::var(k).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let require_key = env_truthy("NOMT_REQUIRE_API_KEY")
+        || env_truthy("PRODUCTION")
+        || env_truthy("PEER_SYNC_ENABLED")
+        || std::env::var("ENVIRONMENT").is_ok_and(|v| v.eq_ignore_ascii_case("production"));
+    let expected_opt = std::env::var("NOMT_SIDECAR_API_KEY")
+        .ok()
+        .filter(|s| !s.is_empty());
+    verify_sidecar_write_auth(req.headers(), require_key, expected_opt.as_deref())?;
+    Ok(next.run(req).await)
+}
+
 // TAG: surface=blockchain owner=blockchain-team rule=BC-001
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -387,39 +435,6 @@ async fn main() -> anyhow::Result<()> {
             tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
             state_clone.peer_sync.discover_peers().await;
         });
-    }
-
-    /// Constant-time API key check for sidecar write/sync endpoints when `NOMT_SIDECAR_API_KEY` is set.
-    async fn sidecar_auth_middleware(
-        req: axum::extract::Request,
-        next: axum::middleware::Next,
-    ) -> Result<axum::response::Response, axum::http::StatusCode> {
-        let require_key = std::env::var("NOMT_REQUIRE_API_KEY")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        let expected_opt = std::env::var("NOMT_SIDECAR_API_KEY")
-            .ok()
-            .filter(|s| !s.is_empty());
-        if require_key && expected_opt.is_none() {
-            return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
-        }
-        if let Some(expected) = expected_opt {
-            use sha2::{Digest, Sha256};
-            let provided = req
-                .headers()
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let a: [u8; 32] = Sha256::digest(provided.as_bytes()).into();
-            let b: [u8; 32] = Sha256::digest(expected.as_bytes()).into();
-            let diff = a
-                .iter()
-                .zip(b.iter())
-                .fold(0u8, |acc, (x, y)| acc | (x ^ y));
-            if diff != 0 {
-                return Err(axum::http::StatusCode::UNAUTHORIZED);
-            }
-        }
-        Ok(next.run(req).await)
     }
 
     // Build HTTP router
@@ -660,6 +675,19 @@ mod tests {
         assert!(unconfigured.exists);
         assert!(unconfigured.user_id.is_none());
         assert!(unconfigured.report_type.is_none());
+
+        // Fail-closed sidecar write auth: required key unset -> 503 SERVICE_UNAVAILABLE
+        assert_eq!(
+            verify_sidecar_write_auth(&HeaderMap::new(), true, None),
+            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(
+            verify_sidecar_write_auth(&HeaderMap::new(), true, Some("secret-k")),
+            Err(axum::http::StatusCode::UNAUTHORIZED)
+        );
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert("x-api-key", "secret-k".parse().unwrap());
+        assert!(verify_sidecar_write_auth(&ok_headers, true, Some("secret-k")).is_ok());
     }
     // TAG: surface=blockchain owner=blockchain-team rule=BC-001
 }

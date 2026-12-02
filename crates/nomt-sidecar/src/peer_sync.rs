@@ -80,13 +80,17 @@ pub struct PeerSyncService {
     client: Client,
     /// Known peer addresses (cached)
     peers: Arc<RwLock<HashSet<String>>>,
+    /// Bound concurrent outbound peer-sync broadcast tasks
+    broadcast_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl PeerSyncService {
     /// Create a new peer sync service
     pub fn new(config: PeerSyncConfig) -> Self {
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
 
@@ -94,6 +98,7 @@ impl PeerSyncService {
             config,
             client,
             peers: Arc::new(RwLock::new(HashSet::new())),
+            broadcast_sem: Arc::new(tokio::sync::Semaphore::new(16)),
         }
         // TAG: surface=blockchain owner=blockchain-team rule=BC-001
     }
@@ -168,14 +173,19 @@ impl PeerSyncService {
         }
 
         for peer in peers {
+            let Ok(permit) = self.broadcast_sem.clone().try_acquire_owned() else {
+                warn!(peer = %peer, "Skipping peer broadcast: concurrency cap reached");
+                continue;
+            };
             let url = format!("{peer}/sync/store");
             let client = self.client.clone();
             let req = request.clone();
             let peer_clone = peer.clone();
             let api_key = self.config.api_key.clone();
 
-            // Fire and forget - don't block on peer responses
+            // Fire and forget - don't block on peer responses, bounded by Semaphore permit
             tokio::spawn(async move {
+                let _permit = permit;
                 let mut builder = client.post(&url).json(&req);
                 if let Some(ref key) = api_key {
                     if !key.is_empty() {

@@ -81,7 +81,8 @@ impl EncryptionConfig {
     ///
     /// Returns an error if the operation fails.
     pub fn from_env() -> Result<Self> {
-        let enabled = std::env::var("FRESHCREDIT_ENCRYPTION_ENABLED")
+        let enabled = std::env::var("TOKEN_ENCRYPTION_ENABLED")
+            .or_else(|_| std::env::var("FRESHCREDIT_ENCRYPTION_ENABLED"))
             .map(|v| v.to_lowercase() != "false")
             .unwrap_or(true); // Enabled by default
 
@@ -97,7 +98,9 @@ impl EncryptionConfig {
         }
 
         // Try to load encryption key
-        let encryptor = if let Ok(hex_key) = std::env::var("FRESHCREDIT_TOKEN_ENCRYPTION_KEY") {
+        let encryptor = if let Ok(hex_key) = std::env::var("TOKEN_ENCRYPTION_KEY")
+            .or_else(|_| std::env::var("FRESHCREDIT_TOKEN_ENCRYPTION_KEY"))
+        {
             let enc = TokenEncryptor::from_hex_key(&hex_key)?;
             tracing::info!("✅ Token encryption enabled with configured key");
             Some(enc)

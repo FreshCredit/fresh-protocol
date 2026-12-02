@@ -64,18 +64,31 @@ pub fn compute_bound_leaf_hash(namespace: &str, data: impl AsRef<[u8]>) -> Strin
     hex::encode(hasher.finalize().as_bytes())
 }
 
-/// Compute a deterministic RFC 6962 binary Merkle root over sorted 32-byte hex leaves.
+/// Compute a deterministic RFC 9162 §2.1.1 binary Merkle root over sorted 32-byte hex leaves.
+///
+/// Empty trees return `BLAKE3("")` (distinct from `compute_leaf_hash(b"empty")`, which carries the
+/// `0x00` leaf domain prefix).
 #[must_use]
 pub fn compute_merkle_root(ordered_leaves: &[String]) -> String {
     if ordered_leaves.is_empty() {
-        return compute_leaf_hash(b"empty");
+        return hex::encode(blake3::hash(b"").as_bytes());
     }
     if ordered_leaves.len() == 1 {
-        return ordered_leaves[0].clone();
+        return match decode_digest_32(&ordered_leaves[0]) {
+            Ok(bytes) => hex::encode(bytes),
+            Err(_) => compute_leaf_hash(ordered_leaves[0].as_bytes()),
+        };
     }
     let mut level: Vec<[u8; DIGEST_LEN]> = ordered_leaves
         .iter()
-        .map(|h| decode_digest_32(h).unwrap_or_else(|_| *blake3::hash(h.as_bytes()).as_bytes()))
+        .map(|h| {
+            decode_digest_32(h).unwrap_or_else(|_| {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(&[LEAF_DOMAIN_PREFIX]);
+                hasher.update(h.as_bytes());
+                *hasher.finalize().as_bytes()
+            })
+        })
         .collect();
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
@@ -212,7 +225,11 @@ impl NomtProof {
         expected_root: &str,
         expected_leaf_hash: &str,
     ) -> Result<bool, ProofError> {
-        if self.root != expected_root || self.leaf_hash != expected_leaf_hash {
+        let self_root = decode_digest_32(&self.root)?;
+        let exp_root = decode_digest_32(expected_root)?;
+        let self_leaf = decode_digest_32(&self.leaf_hash)?;
+        let exp_leaf = decode_digest_32(expected_leaf_hash)?;
+        if self_root != exp_root || self_leaf != exp_leaf {
             return Ok(false);
         }
         self.verify()
@@ -805,6 +822,24 @@ mod tests {
                     .unwrap());
             }
         }
+    }
+
+    #[test]
+    fn test_rfc9162_empty_root_distinct_from_single_empty_leaf_and_case_insensitive_verify() {
+        let empty_root = compute_merkle_root(&[]);
+        let single_empty_leaf = compute_leaf_hash(b"empty");
+        let single_leaf_root = compute_merkle_root(std::slice::from_ref(&single_empty_leaf));
+        assert_ne!(empty_root, single_leaf_root);
+        assert_eq!(empty_root, hex::encode(blake3::hash(b"").as_bytes()));
+
+        let l1 = compute_bound_leaf_hash("ns:1", b"alpha");
+        let l2 = compute_bound_leaf_hash("ns:2", b"beta");
+        let leaves = vec![l1.clone(), l2];
+        let root = compute_merkle_root(&leaves);
+        let proof = build_merkle_proof(&leaves, &l1).unwrap();
+        assert!(proof
+            .verify_against(&root.to_ascii_uppercase(), &l1.to_ascii_uppercase())
+            .unwrap());
     }
     // TAG: surface=blockchain owner=blockchain-team rule=BC-001
 }

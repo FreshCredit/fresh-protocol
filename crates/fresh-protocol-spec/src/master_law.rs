@@ -60,11 +60,13 @@ impl MasterLawParams {
             return Err(MasterLawError::NonFiniteInput);
         }
         if self.lambda_plus < 0.0
+            || self.lambda_plus > 10.0
             || self.lambda_minus < 0.0
+            || self.lambda_minus > 10.0
             || self.leak_delta <= 0.0
             || self.leak_delta > 1.0
             || !(0.0..=1.0).contains(&self.s_base)
-            || self.scale_s_d <= 0.0
+            || !(1e-4..=100.0).contains(&self.scale_s_d)
         {
             return Err(MasterLawError::InvalidParameterDomain);
         }
@@ -94,10 +96,17 @@ impl MasterLawParams {
         }
         let s_d = self.scale_s_d.max(1e-4);
         let eps = (v_t - e_t) / s_d;
+        if !eps.is_finite() {
+            return Err(MasterLawError::InvalidParameterDomain);
+        }
         let pos_term = self.lambda_plus * eps.max(0.0) * r_t;
         let neg_term = self.lambda_minus * eps.min(0.0) * r_t;
         let leak_term = self.leak_delta * (current_s - self.s_base);
-        Ok((current_s + pos_term + neg_term - leak_term).clamp(0.0, 1.0))
+        let next_s = current_s + pos_term + neg_term - leak_term;
+        if !next_s.is_finite() {
+            return Err(MasterLawError::InvalidParameterDomain);
+        }
+        Ok(next_s.clamp(0.0, 1.0))
     }
 
     /// Fixed-point integer scale matching `formal/zk_master_law_stp.py` (`SCALE = 10^9`).
@@ -144,14 +153,28 @@ impl MasterLawParams {
         let eps = if s_d_fixed == Self::FIXED_SCALE {
             v - e
         } else {
-            ((v - e) * Self::FIXED_SCALE).div_euclid(s_d_fixed)
+            (v - e)
+                .checked_mul(Self::FIXED_SCALE)
+                .ok_or(MasterLawError::InvalidParameterDomain)?
+                .div_euclid(s_d_fixed)
         };
         let (eps_p, eps_n) = if eps >= 0 { (eps, 0) } else { (0, -eps) };
-        let num_d = (lp * eps_p - ln * eps_n) * r;
+        let weighted = lp
+            .checked_mul(eps_p)
+            .and_then(|p| ln.checked_mul(eps_n).and_then(|n| p.checked_sub(n)))
+            .ok_or(MasterLawError::InvalidParameterDomain)?;
+        let num_d = weighted
+            .checked_mul(r)
+            .ok_or(MasterLawError::InvalidParameterDomain)?;
         let q_d = num_d.div_euclid(Self::FIXED_SCALE * Self::FIXED_SCALE);
-        let num_l = delta * (s - s_base);
+        let num_l = delta
+            .checked_mul(s - s_base)
+            .ok_or(MasterLawError::InvalidParameterDomain)?;
         let q_l = num_l.div_euclid(Self::FIXED_SCALE);
-        let unclamped = s + q_d - q_l;
+        let unclamped = s
+            .checked_add(q_d)
+            .and_then(|v_acc| v_acc.checked_sub(q_l))
+            .ok_or(MasterLawError::InvalidParameterDomain)?;
         let clamped = unclamped.clamp(0, Self::FIXED_SCALE);
         i64::try_from(clamped).map_err(|_| MasterLawError::InvalidParameterDomain)
     }
@@ -268,5 +291,28 @@ mod tests {
                 "scale_s_d={scale_s_d}, diff={diff}, float={s_float}, fixed={s_fixed}"
             );
         }
+    }
+
+    #[test]
+    fn test_master_law_rejects_nan_smuggling_and_i128_overflow() {
+        let p = MasterLawParams::default();
+        let res = p.step_clamped(0.5, 1e308, -1e308, 0.0);
+        assert_eq!(res, Err(MasterLawError::InvalidParameterDomain));
+
+        let high_gain = MasterLawParams {
+            lambda_plus: 1e30,
+            lambda_minus: 1.0,
+            leak_delta: 0.01,
+            s_base: 0.5,
+            scale_s_d: 1.0,
+        };
+        assert_eq!(
+            high_gain.step_clamped(0.5, 0.8, 0.5, 1.0),
+            Err(MasterLawError::InvalidParameterDomain)
+        );
+        assert_eq!(
+            high_gain.step_fixed_i64(500_000_000, 800_000_000, 500_000_000, 1_000_000_000),
+            Err(MasterLawError::InvalidParameterDomain)
+        );
     }
 }

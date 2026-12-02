@@ -49,12 +49,15 @@ impl SessionStorage for LibSqlSessionStorage {
         // TAG: surface=security owner=platform-team rule=MID-001
     ) -> Result<Option<Session>, SessionError> {
         let now = Utc::now();
+        let now_ts = now.timestamp();
         let new_expires_at = now + timeout;
 
+        // Only refresh rows whose idle expiry has NOT elapsed; otherwise return the unmodified row
+        // so SessionMiddleware::validate_session classifies it as Expired and deletes it.
         let query = r"
             UPDATE sessions
             SET last_activity = ?, expires_at = ?
-            WHERE id = ?
+            WHERE id = ? AND expires_at > ?
             RETURNING id, user_id, created_at, last_activity, expires_at, data,
                       user_agent, ip_address, device_type, os, browser, country,
                       access_token, refresh_token_encrypted, refresh_token_expires_at,
@@ -65,13 +68,15 @@ impl SessionStorage for LibSqlSessionStorage {
             .conn
             .query(
                 query,
-                libsql::params![now.timestamp(), new_expires_at.timestamp(), session_id],
+                libsql::params![now_ts, new_expires_at.timestamp(), session_id, now_ts],
             )
             .await?;
 
-        rows.next()
-            .await?
-            .map_or(Ok(None), |row| Self::row_to_session(&row))
+        if let Some(row) = rows.next().await? {
+            Self::row_to_session(&row)
+        } else {
+            self.get(session_id).await
+        }
     }
 
     async fn update_activity(
@@ -813,5 +818,45 @@ mod tests {
         assert_eq!(retrieved.device_info.os, Some("Windows".to_string()));
         assert_eq!(retrieved.device_info.browser, Some("Unknown".to_string()));
         assert_eq!(retrieved.device_info.country, Some("US".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_get_and_refresh_does_not_resurrect_expired_session_and_fk_cascades() {
+        let storage = Arc::new(in_memory_storage().await);
+        let mut expired = test_session("user_exp");
+        expired.created_at = Utc::now() - Duration::minutes(120);
+        expired.expires_at = Utc::now() - Duration::minutes(5);
+        let sid = expired.id.clone();
+        storage.create(expired).await.unwrap();
+        storage
+            .record_artifact(SessionArtifact::login(
+                sid.clone(),
+                "user_exp".to_string(),
+                Some("203.0.113.10".to_string()),
+            ))
+            .await
+            .unwrap();
+
+        let middleware = crate::middleware::SessionMiddleware::new(
+            storage.clone(),
+            crate::config::SessionConfig::default(),
+        );
+        let res = middleware.validate_session(&sid).await;
+        assert!(
+            matches!(res, Err(SessionError::Expired)),
+            "expected SessionError::Expired, got {res:?}"
+        );
+        assert!(
+            storage.get(&sid).await.unwrap().is_none(),
+            "expired session row must be deleted"
+        );
+        assert!(
+            storage
+                .get_session_artifacts(&sid)
+                .await
+                .unwrap()
+                .is_empty(),
+            "PRAGMA foreign_keys = ON must cascade-delete session_artifacts"
+        );
     }
 }

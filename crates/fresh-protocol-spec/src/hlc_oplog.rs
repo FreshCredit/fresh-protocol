@@ -39,13 +39,59 @@ impl HlcClock {
         if physical_ms > self.wall_ms {
             self.wall_ms = physical_ms;
             self.logical = 0;
+        } else if self.logical == u32::MAX {
+            self.wall_ms = self.wall_ms.saturating_add(1);
+            self.logical = 0;
         } else {
-            self.logical = self.logical.saturating_add(1);
+            self.logical += 1;
         }
         HlcTimestamp {
             wall_ms: self.wall_ms,
             logical: self.logical,
         }
+    }
+
+    /// Observe a remote [`HlcTimestamp`] per Kulkarni & Demirbas (2014) Algorithm 1,
+    /// rejecting clocks that exceed `physical_ms + max_drift_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MasterLawError::InvalidParameterDomain`] if the remote wall clock exceeds
+    /// the allowed forward drift or if the logical counter overflows.
+    pub fn observe_remote(
+        &mut self,
+        remote: HlcTimestamp,
+        physical_ms: u64,
+        max_drift_ms: u64,
+    ) -> Result<HlcTimestamp, MasterLawError> {
+        if remote.wall_ms.saturating_sub(physical_ms) > max_drift_ms {
+            return Err(MasterLawError::InvalidParameterDomain);
+        }
+        let prev_wall = self.wall_ms;
+        let max_wall = prev_wall.max(remote.wall_ms).max(physical_ms);
+        let next_logical = if max_wall == prev_wall && max_wall == remote.wall_ms {
+            self.logical
+                .max(remote.logical)
+                .checked_add(1)
+                .ok_or(MasterLawError::InvalidParameterDomain)?
+        } else if max_wall == prev_wall {
+            self.logical
+                .checked_add(1)
+                .ok_or(MasterLawError::InvalidParameterDomain)?
+        } else if max_wall == remote.wall_ms {
+            remote
+                .logical
+                .checked_add(1)
+                .ok_or(MasterLawError::InvalidParameterDomain)?
+        } else {
+            0
+        };
+        self.wall_ms = max_wall;
+        self.logical = next_logical;
+        Ok(HlcTimestamp {
+            wall_ms: self.wall_ms,
+            logical: self.logical,
+        })
     }
 }
 
@@ -65,7 +111,27 @@ pub struct ValidationOp {
 }
 
 impl ValidationOp {
-    /// Construct a `ValidationOp` with a canonical SHA-256 `event_id`.
+    /// Compute the length-prefixed canonical SHA-256 content digest for `(actor, seq, v_fixed, e_fixed, r_fixed)`.
+    #[must_use]
+    pub fn canonical_event_id(
+        actor: &str,
+        seq: u64,
+        v_fixed: i64,
+        e_fixed: i64,
+        r_fixed: i64,
+    ) -> String {
+        let mut h = Sha256::new();
+        h.update(b"TFP_OP_V2:");
+        h.update((actor.len() as u64).to_be_bytes());
+        h.update(actor.as_bytes());
+        h.update(seq.to_be_bytes());
+        h.update(v_fixed.to_be_bytes());
+        h.update(e_fixed.to_be_bytes());
+        h.update(r_fixed.to_be_bytes());
+        hex::encode(h.finalize())
+    }
+
+    /// Construct a `ValidationOp` with a canonical length-prefixed SHA-256 `event_id`.
     #[must_use]
     pub fn new(
         hlc: HlcTimestamp,
@@ -75,25 +141,34 @@ impl ValidationOp {
         e_fixed: i64,
         r_fixed: i64,
     ) -> Self {
-        let mut h = Sha256::new();
-        h.update(format!("TFP_OP_V1:{actor}:{seq}:{v_fixed}:{e_fixed}:{r_fixed}").as_bytes());
         Self {
             hlc,
-            event_id: hex::encode(h.finalize()),
+            event_id: Self::canonical_event_id(actor, seq, v_fixed, e_fixed, r_fixed),
             v_fixed,
             e_fixed,
             r_fixed,
         }
+    }
+
+    /// Verify that `self.event_id` matches the canonical digest for `(actor, seq)` and current payloads.
+    #[must_use]
+    pub fn verify_event_id(&self, actor: &str, seq: u64) -> bool {
+        let expected =
+            Self::canonical_event_id(actor, seq, self.v_fixed, self.e_fixed, self.r_fixed);
+        self.event_id.eq_ignore_ascii_case(&expected)
     }
 }
 
 /// Deterministically fold an arbitrary-order `G-Set` slice of [`ValidationOp`]s
 /// into a final clamped `[0, FIXED_SCALE]` trust standing.
 ///
+/// Rejects malformed `event_id` digests and conflicting duplicate `(hlc, event_id)` keys
+/// so replay remains strictly order-invariant (Strong Eventual Consistency).
+///
 /// # Errors
 ///
 /// Returns [`MasterLawError`] if `params`, `s_init_fixed`, or any operation falls
-/// outside the verified fixed-point domain.
+/// outside the verified fixed-point domain or exhibits an `event_id` conflict.
 pub fn replay_gset_fixed_i64(
     params: &MasterLawParams,
     s_init_fixed: i64,
@@ -104,11 +179,29 @@ pub fn replay_gset_fixed_i64(
         return Err(MasterLawError::InvalidParameterDomain);
     }
 
-    let mut ordered: BTreeMap<(u64, u32, &str), &ValidationOp> = BTreeMap::new();
+    let mut ordered: BTreeMap<(u64, u32, String), &ValidationOp> = BTreeMap::new();
     for op in ops {
-        ordered
-            .entry((op.hlc.wall_ms, op.hlc.logical, op.event_id.as_str()))
-            .or_insert(op);
+        let Ok(digest) = hex::decode(&op.event_id) else {
+            return Err(MasterLawError::InvalidParameterDomain);
+        };
+        if digest.len() != 32 {
+            return Err(MasterLawError::InvalidParameterDomain);
+        }
+        let key = (
+            op.hlc.wall_ms,
+            op.hlc.logical,
+            op.event_id.to_ascii_lowercase(),
+        );
+        if let Some(&existing) = ordered.get(&key) {
+            if existing.v_fixed != op.v_fixed
+                || existing.e_fixed != op.e_fixed
+                || existing.r_fixed != op.r_fixed
+            {
+                return Err(MasterLawError::InvalidParameterDomain);
+            }
+        } else {
+            ordered.insert(key, op);
+        }
     }
 
     let mut s = s_init_fixed;
@@ -182,6 +275,43 @@ mod tests {
         assert_eq!(
             replay_gset_fixed_i64(&params, 500_000_000, &stream_a).unwrap(),
             replay_gset_fixed_i64(&params, 500_000_000, &stream_b).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_hlc_gset_rejects_conflicting_event_id_and_delimiter_collision() {
+        let params = MasterLawParams::default();
+        let mut clk_a = HlcClock::default();
+        let mut clk_b = HlcClock::default();
+        let ts = clk_a.tick(1_700_000_000_000);
+        let obs = clk_b.observe_remote(ts, 1_700_000_000_000, 60_000).unwrap();
+        assert!(obs > ts);
+        assert!(clk_b
+            .observe_remote(
+                HlcTimestamp {
+                    wall_ms: 1_700_000_120_000,
+                    logical: 0
+                },
+                1_700_000_000_000,
+                60_000,
+            )
+            .is_err());
+
+        let op_a = ValidationOp::new(ts, "a:0", 1, 900_000_000, 100_000_000, FIXED_SCALE);
+        let op_b = ValidationOp::new(ts, "a", 0, 900_000_000, 100_000_000, FIXED_SCALE);
+        assert_ne!(op_a.event_id, op_b.event_id);
+        assert!(op_a.verify_event_id("a:0", 1));
+        assert!(!op_a.verify_event_id("a", 0));
+
+        let mut spoof = op_a.clone();
+        spoof.v_fixed = 100_000_000;
+        assert_eq!(
+            replay_gset_fixed_i64(&params, 500_000_000, &[op_a.clone(), spoof.clone()]),
+            Err(MasterLawError::InvalidParameterDomain)
+        );
+        assert_eq!(
+            replay_gset_fixed_i64(&params, 500_000_000, &[spoof, op_a]),
+            Err(MasterLawError::InvalidParameterDomain)
         );
     }
 }

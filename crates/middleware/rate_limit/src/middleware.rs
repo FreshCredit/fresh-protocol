@@ -2,19 +2,26 @@
 //! Axum middleware for rate limiting
 
 use axum::{
-    extract::{ConnectInfo, Request},
+    extract::Request,
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 use tracing::{instrument, warn};
 
+#[cfg(test)]
+use crate::ip_extract::RateLimitSubject;
 use crate::{
     config::RateLimitConfig,
+    ip_extract::extract_identifier,
     limiter::{RateLimitError, RateLimiter},
 };
+#[cfg(test)]
+use axum::extract::ConnectInfo;
 use freshcredit_core_timing::SystemClock;
+#[cfg(test)]
+use std::net::SocketAddr;
 
 /// Rate limit layer for Axum
 #[derive(Clone, Debug)]
@@ -132,99 +139,50 @@ impl RateLimitLayer {
 }
 
 /// Check if a route should be exempt from rate limiting.
-/// SECURITY: Only GET/HEAD render pages for auth paths are exempt; state-changing
-/// auth methods (POST/PUT/DELETE/PATCH) MUST route through `auth_limiter` in `handle()`.
+/// SECURITY: Only GET/HEAD render pages for auth/UI paths are exempt; state-changing
+/// methods (POST/PUT/DELETE/PATCH) MUST remain rate-limited.
 fn should_exempt_from_rate_limit(method: &Method, path: &str) -> bool {
     let is_read_only = matches!(*method, Method::GET | Method::HEAD);
-    // Exempt static assets (CSS, JS, fonts, icons, images)
-    if path.starts_with("/static/") {
-        return true;
-    }
-
-    // Exempt health checks and well-known endpoints
-    if matches!(
-        path,
-        "/" | "/health" | "/favicon.ico" | "/.well-known/did-configuration.json"
-    ) {
-        return true;
-    }
-
-    // SECURITY FIX: Authentication endpoints are NO LONGER exempt
-    // They now use stricter rate limiting via is_auth_endpoint() below
-    // Previously: "/login", "/test-signin", "/auth/callback", "/logout" were exempt
-    // This was a CRITICAL security vulnerability allowing brute force attacks
-
-    // Exempt webhook endpoints (external services)
-    if path.starts_with("/api/webhooks/") {
-        return true;
-        // TAG: surface=security owner=platform-team rule=GENERAL-001
-    }
-
-    // Exempt critical database and UI endpoints that are called on every page load
-    // These endpoints are protected by authentication, not rate limiting
-    if matches!(
-        path,
-        "/api/database/token"           // Browser database initialization
-            | "/api/notifications/unread-count"  // Header notification badge
-            | "/api/user/me"                     // Header user info
-            | "/api/session/status"              // Session keepalive
-            | "/api/session/activity" // Session activity tracking
-    ) {
-        return true;
-    }
-
-    // Exempt logo proxy (cosmetic, no security impact)
-    if path.starts_with("/api/logo-proxy") {
-        return true;
-    }
-
-    // Exempt Turso sync proxy (already has circuit breaker and backoff logic)
-    if path.starts_with("/api/turso-sync") {
-        return true;
-    }
-
-    // Exempt authenticated consumer page routes
-    // These are protected by authentication middleware, not rate limiting
-    // Rate limiting authenticated pages causes 429 errors on normal navigation
-    if matches!(
-        path,
-        "/dashboard"
-            | "/reports"
-            | "/settings"
-            | "/accounts"
-            | "/transactions"
-            | "/profile"
-            | "/notifications"
-            | "/connect"
-            | "/connect/bank"
-            | "/connect/crypto"
-            | "/connect/identity"
-    ) {
-        return true;
-    }
-
-    // Exempt provider business section routes (authenticated providers)
-    // All /business/* routes are for authenticated providers
-    if path.starts_with("/business") {
-        return true;
-    }
-    // TAG: surface=security owner=security-team rule=SEC-001
-
-    // Exempt shared informational routes
-    if matches!(
-        path,
-        "/help" | "/support" | "/privacy" | "/terms" | "/about" | "/contact"
-    ) {
-        return true;
-    }
-
-    // Exempt public authentication render pages (GET/HEAD ONLY).
-    // State-changing POST requests to /login, /register, /forgot-password, /reset-password,
-    // /auth/callback, /auth/verify, etc. MUST NOT be exempted here so `auth_limiter` enforces 429s.
-    if is_read_only
-        && matches!(
+    if path.starts_with("/static/")
+        || path.starts_with("/api/webhooks/")
+        || path.starts_with("/api/turso-sync")
+        || matches!(
             path,
-            "/login"
+            "/" | "/health" | "/favicon.ico" | "/.well-known/did-configuration.json"
+        )
+    {
+        return true;
+    }
+
+    if is_read_only {
+        if path.starts_with("/api/logo-proxy") || path.starts_with("/business") {
+            return true;
+        }
+        if matches!(
+            path,
+            "/api/database/token"
+                | "/api/notifications/unread-count"
+                | "/api/user/me"
+                | "/api/session/status"
+                | "/api/session/activity"
+                | "/dashboard"
+                | "/reports"
+                | "/settings"
+                | "/accounts"
+                | "/transactions"
+                | "/profile"
+                | "/notifications"
+                | "/connect"
+                | "/connect/bank"
+                | "/connect/crypto"
+                | "/connect/identity"
+                | "/help"
+                | "/support"
+                | "/privacy"
+                | "/terms"
+                | "/about"
+                | "/contact"
+                | "/login"
                 | "/register"
                 | "/forgot-password"
                 | "/reset-password"
@@ -236,9 +194,9 @@ fn should_exempt_from_rate_limit(method: &Method, path: &str) -> bool {
                 | "/solutions"
                 | "/download"
                 | "/book"
-        )
-    {
-        return true;
+        ) {
+            return true;
+        }
     }
 
     // Exempt debug routes ONLY when explicitly outside production
@@ -276,63 +234,6 @@ fn is_auth_endpoint(method: &Method, path: &str) -> bool {
             | "/auth/refresh"
             | "/logout"
     ) && is_state_changing
-}
-
-/// Extract identifier from request (IP address or user ID)
-/// `CLOUD_RUN_FIX`: Improved IP extraction to handle multiple proxy scenarios
-///
-/// # X-Forwarded-For trust model
-///
-/// The FIRST `X-Forwarded-For` entry is client-supplied and trivially
-/// spoofable — keying the limiter on it lets an attacker mint a fresh bucket
-/// per request and evade rate limits entirely. Our deployment topology is
-/// client -> Cloud Run -> nginx -> app, and nginx uses
-/// `$proxy_add_x_forwarded_for`, so each trusted hop APPENDS the peer it
-/// observed to the END of the header. Only the LAST entry is therefore
-/// platform-attested; every earlier entry may have been planted by the
-/// client. We key on the last entry and ignore the rest. When the header is
-/// absent we fall back to the connection's peer address (`ConnectInfo`),
-/// which the platform sets from the real TCP peer.
-fn extract_identifier(req: &Request) -> String {
-    // Try to get user ID from extensions (supports both AuthenticatedUser and String)
-    if let Some(user) = req.extensions().get::<auth::types::AuthenticatedUser>() {
-        return format!("user:{}", user.user_id);
-    }
-    if let Some(user_id) = req.extensions().get::<String>() {
-        return format!("user:{user_id}");
-    }
-
-    // Check connection peer address first; only trust X-Forwarded-For (rightmost proxy-appended IP)
-    // when behind a reverse proxy (peer is absent in unit tests or is loopback/private, or TRUST_PROXY_HEADERS=1).
-    let peer_addr = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
-    let behind_proxy = peer_addr.is_none_or(|ip| ip.is_loopback())
-        || std::env::var("TRUST_PROXY_HEADERS")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-
-    let client_ip = if behind_proxy {
-        req.headers()
-            .get("X-Forwarded-For")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.split(',').next_back().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| peer_addr.map(|ip| ip.to_string()))
-    } else {
-        peer_addr.map(|ip| ip.to_string())
-    };
-
-    if let Some(ip) = client_ip {
-        if !ip.is_empty() && ip != "unknown" {
-            return format!("ip:{ip}");
-        }
-    }
-
-    // Log when IP extraction fails for debugging
-    tracing::debug!("Could not extract client IP for rate limiting, using 'unknown'");
-    "ip:unknown".to_string()
 }
 
 /// Add rate limit headers to response
@@ -520,8 +421,32 @@ mod tests {
     #[test]
     fn test_extract_identifier_with_extension() {
         let mut req = Request::new(Body::empty());
-        req.extensions_mut().insert("user-123".to_string());
+        req.extensions_mut()
+            .insert(RateLimitSubject("user-123".to_string()));
         assert_eq!(extract_identifier(&req), "user:user-123");
+
+        // Bare String extensions (e.g. request/correlation IDs) must NOT key rate limits
+        let mut bare_req = Request::new(Body::empty());
+        bare_req
+            .extensions_mut()
+            .insert("correlation-uuid-999".to_string());
+        assert_eq!(extract_identifier(&bare_req), "ip:unknown");
+    }
+
+    #[test]
+    fn test_extract_identifier_ipv6_slash_64_canonicalization() {
+        let mut r1 = Request::new(Body::empty());
+        r1.headers_mut().insert(
+            "X-Forwarded-For",
+            HeaderValue::from_static("2001:db8:abcd:1234::1"),
+        );
+        let mut r2 = Request::new(Body::empty());
+        r2.headers_mut().insert(
+            "X-Forwarded-For",
+            HeaderValue::from_static("2001:0db8:abcd:1234:ffff:ffff:ffff:fffe"),
+        );
+        assert_eq!(extract_identifier(&r1), "ip:2001:db8:abcd:1234::/64");
+        assert_eq!(extract_identifier(&r1), extract_identifier(&r2));
     }
 
     #[test]
@@ -691,6 +616,8 @@ mod tests {
         assert!(!should_exempt_from_rate_limit(&p, "/reset-password"));
         assert!(!should_exempt_from_rate_limit(&g, "/api/transactions"));
         assert!(!should_exempt_from_rate_limit(&g, "/api/payments"));
+        assert!(!should_exempt_from_rate_limit(&p, "/business/transfer"));
+        assert!(!should_exempt_from_rate_limit(&p, "/api/database/token"));
         assert!(!should_exempt_from_rate_limit(&p, "/api/auth/login"));
         assert!(!should_exempt_from_rate_limit(&p, "/api/auth/2fa/verify"));
     }
