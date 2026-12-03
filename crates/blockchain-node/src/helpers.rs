@@ -18,9 +18,15 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{info, warn};
 
 // TAG: surface=blockchain owner=blockchain-team rule=BLOCKCHAIN-001
-/// Extract and validate JWT from Authorization header
+/// Extract and validate JWT from Authorization header (RFC 9110 §11.1 case-insensitive scheme)
 pub fn extract_jwt(auth_header: &str) -> Option<&str> {
-    auth_header.strip_prefix("Bearer ")
+    let trimmed = auth_header.trim_start();
+    let prefix = trimmed.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    let token = trimmed[7..].trim();
+    (!token.is_empty()).then_some(token)
 }
 
 // TAG: surface=blockchain owner=blockchain-team rule=BLOCKCHAIN-001
@@ -105,13 +111,14 @@ pub async fn jwt_auth_middleware(
     })?;
 
     // TAG: surface=blockchain owner=blockchain-team rule=BLOCKCHAIN-001
-    // Validate JWT
+    // Validate JWT (do not leak underlying key/signature error details to unauthenticated callers)
     let claims = validate_jwt(token).map_err(|e| {
+        warn!("JWT validation failed: {e}");
         (
             StatusCode::UNAUTHORIZED,
             Json(crate::config::AuthError {
                 error: "unauthorized".to_string(),
-                message: format!("Invalid token: {e}"),
+                message: "Invalid or expired token".to_string(),
             }),
         )
     })?;

@@ -83,6 +83,20 @@ impl JwtManager {
         Self::with_issuer_and_audience(secret, "freshcredit", "freshcredit-api")
     }
 
+    /// Construct from `JWT_SECRET`, `JWT_ISSUER`, and `JWT_AUDIENCE` environment variables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthConfigError::WeakJwtSecret`] if `JWT_SECRET` is missing or `< 32` bytes.
+    pub fn from_env() -> Result<Self, crate::types::AuthConfigError> {
+        let secret = std::env::var("JWT_SECRET")
+            .map_err(|_| crate::types::AuthConfigError::WeakJwtSecret)?;
+        let issuer = std::env::var("JWT_ISSUER").unwrap_or_else(|_| "freshcredit".to_string());
+        let audience =
+            std::env::var("JWT_AUDIENCE").unwrap_or_else(|_| "freshcredit-api".to_string());
+        Self::with_issuer_and_audience(secret.as_bytes(), issuer, audience)
+    }
+
     /// Create a new JWT manager with a secret key
     ///
     /// # Arguments
@@ -183,7 +197,14 @@ impl JwtManager {
     ///
     /// Returns an error if the operation fails.
     pub fn validate_token_full(&self, token: &str) -> Result<JwtClaims, AuthError> {
-        self.validate_token(token)
+        let claims = self.validate_token(token)?;
+        let now = chrono::Utc::now().timestamp();
+        if claims.iat > now + i64::try_from(self.validation.leeway).unwrap_or(60) {
+            return Err(AuthError::Internal(
+                "Token issued-at (iat) is in the future".to_string(),
+            ));
+        }
+        Ok(claims)
     }
 
     /// Extract bearer token from Authorization header (RFC 9110 §11.1 case-insensitive scheme).
