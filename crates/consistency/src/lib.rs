@@ -856,7 +856,7 @@ mod tests {
                             .execute_fenced(
                                 &tok,
                                 "INSERT INTO race_counter (n) VALUES (?1)",
-                                vec![libsql::Value::Integer(i64::try_from(tid).unwrap_or(0))],
+                                vec![libsql::Value::Integer(i64::from(tid))],
                             )
                             .await?;
                         c.release_lease("race.job", &holder).await?;

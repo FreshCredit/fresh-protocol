@@ -348,7 +348,7 @@ mod tests {
     fn test_nomt_proof_rejects_path_length_mismatch() {
         let leaf = blake3_leaf_hash(b"leaf");
         let root = blake3_leaf_hash(b"root");
-        let err = parse_proof_inputs(&leaf, &[leaf.clone()], &[], &root).unwrap_err();
+        let err = parse_proof_inputs(&leaf, std::slice::from_ref(&leaf), &[], &root).unwrap_err();
         assert!(err.contains("path length"));
     }
 

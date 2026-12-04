@@ -258,13 +258,13 @@ async fn validator_loop(consistency: Arc<Consistency>, shared: Arc<Shared>, stop
                         .lock()
                         .expect("slot lock")
                         .as_ref()
-                        .unwrap()
+                        .expect("slot 0 populated")
                         .epoch;
                     let epoch_b = shared.slots[1]
                         .lock()
                         .expect("slot lock")
                         .as_ref()
-                        .unwrap()
+                        .expect("slot 1 populated")
                         .epoch;
                     shared
                         .both_valid_rounds

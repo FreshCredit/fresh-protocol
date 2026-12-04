@@ -43,6 +43,10 @@ too-many-arguments-threshold = 7
 # Complex types should use type aliases for clarity
 type-complexity-threshold = 250
 
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
 # Stack frame threshold (default: 512000)
 # The `web` lib-test binary's test-harness descriptor array
 # (`[&TestDescAndFn; N]`, ~176 bytes per test) scales with the unit-test

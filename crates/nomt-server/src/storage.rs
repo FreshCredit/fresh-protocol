@@ -310,7 +310,7 @@ mod tests {
     fn test_compute_root_single() {
         // TAG: surface=blockchain owner=blockchain-team rule=BC-001
         let leaf = compute_leaf_hash(b"hash1");
-        let root = compute_root(&[leaf.clone()]);
+        let root = compute_root(std::slice::from_ref(&leaf));
         assert_eq!(root, leaf);
     }
 

@@ -133,4 +133,5 @@ unsafe_code = { level = "deny", priority = 0 }
 [workspace.lints.clippy]
 multiple_crate_versions = { level = "allow", priority = 1 }
 similar_names = { level = "allow", priority = 2 }
+unwrap_used = { level = "deny", priority = 30 }
 

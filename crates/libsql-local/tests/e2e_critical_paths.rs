@@ -38,7 +38,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn test_db_path(prefix: &str) -> String {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .expect("system clock after unix epoch")
         .as_nanos();
     let tid = std::thread::current().id();
     format!("/tmp/freshcredit_{prefix}_{ts}_{tid:?}.db")
@@ -49,7 +49,7 @@ fn test_db_path(prefix: &str) -> String {
 fn test_user_id() -> String {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .expect("system clock after unix epoch")
         .as_millis();
     format!("test_user_{ts}")
 }

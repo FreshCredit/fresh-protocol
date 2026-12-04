@@ -43,14 +43,22 @@ pub fn parse_sql_schema(sql: &str) -> HashMap<String, TableDef> {
     let mut tables = HashMap::new();
 
     // Find all CREATE TABLE statements
-    let create_table_re =
-            // TAG: surface=database owner=data-team rule=DB-001
-        regex::Regex::new(r"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\s*\(([^;]+)\)")
-            .unwrap();
+    static CREATE_TABLE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        // TAG: surface=database owner=data-team rule=DB-001
+        match regex::Regex::new(
+            r"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\s*\(([^;]+)\)",
+        ) {
+            Ok(re) => re,
+            Err(_) => unreachable!(),
+        }
+    });
 
-    for cap in create_table_re.captures_iter(sql) {
-        let table_name = cap.get(1).unwrap().as_str().to_lowercase();
-        let columns_str = cap.get(2).unwrap().as_str();
+    for cap in CREATE_TABLE_RE.captures_iter(sql) {
+        let (Some(m_table), Some(m_cols)) = (cap.get(1), cap.get(2)) else {
+            continue;
+        };
+        let table_name = m_table.as_str().to_lowercase();
+        let columns_str = m_cols.as_str();
 
         let columns = parse_columns(columns_str);
 

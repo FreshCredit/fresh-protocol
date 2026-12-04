@@ -389,3 +389,42 @@ async fn test_fcra_underwriting_schema_sequestration_wall() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_initialize_schema_restores_foreign_keys_pragma() {
+    let client = LocalClient::new_in_memory().await.unwrap();
+    client.initialize_schema().await.unwrap();
+    let mut rows = client
+        .connection()
+        .query("PRAGMA foreign_keys", ())
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    let fk_enabled: i64 = row.get(0).unwrap();
+    assert_eq!(
+        fk_enabled, 1,
+        "initialize_schema must restore PRAGMA foreign_keys = ON"
+    );
+
+    let client2 = LocalClient::new_in_memory().await.unwrap();
+    let conn2 = client2.connection();
+    crate::schema::initialize_all_schema_tables_no_seed(&conn2)
+        .await
+        .unwrap();
+    let mut rows2 = conn2.query("PRAGMA foreign_keys", ()).await.unwrap();
+    assert_eq!(
+        rows2.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        1
+    );
+
+    let client3 = LocalClient::new_in_memory().await.unwrap();
+    let conn3 = client3.connection();
+    crate::schema::initialize_fcra_underwriting_schema_tables(&conn3)
+        .await
+        .unwrap();
+    let mut rows3 = conn3.query("PRAGMA foreign_keys", ()).await.unwrap();
+    assert_eq!(
+        rows3.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        1
+    );
+}

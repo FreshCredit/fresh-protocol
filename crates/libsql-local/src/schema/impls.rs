@@ -11,10 +11,17 @@ use super::*;
 ///
 /// Returns an error if the operation fails.
 pub async fn initialize_all_schema_tables(conn: &Connection) -> Result<()> {
-    use tracing::info;
-
-    // Disable foreign key constraints during schema initialization
+    // Disable foreign key constraints during DDL ordering, then unconditionally restore ON.
     conn.execute("PRAGMA foreign_keys = OFF", ()).await?;
+    let res = initialize_all_schema_tables_inner(conn).await;
+    let restore = conn.execute("PRAGMA foreign_keys = ON", ()).await;
+    res?;
+    restore?;
+    Ok(())
+}
+
+async fn initialize_all_schema_tables_inner(conn: &Connection) -> Result<()> {
+    use tracing::info;
 
     let mut validations = Vec::new();
 
@@ -283,10 +290,17 @@ async fn init_platform_group(
 ///
 /// Returns an error if the operation fails.
 pub async fn initialize_all_schema_tables_no_seed(conn: &Connection) -> Result<()> {
-    use tracing::info;
-
-    // Disable foreign key constraints during schema initialization
+    // Disable foreign key constraints during DDL ordering, then unconditionally restore ON.
     conn.execute("PRAGMA foreign_keys = OFF", ()).await?;
+    let res = initialize_all_schema_tables_no_seed_inner(conn).await;
+    let restore = conn.execute("PRAGMA foreign_keys = ON", ()).await;
+    res?;
+    restore?;
+    Ok(())
+}
+
+async fn initialize_all_schema_tables_no_seed_inner(conn: &Connection) -> Result<()> {
+    use tracing::info;
 
     let mut validations = Vec::new();
 
@@ -362,9 +376,17 @@ async fn init_business_group_no_seed(
 ///
 /// Returns an error if the operation fails.
 pub async fn initialize_fcra_underwriting_schema_tables(conn: &Connection) -> Result<()> {
+    conn.execute("PRAGMA foreign_keys = OFF", ()).await?;
+    let res = initialize_fcra_underwriting_schema_tables_inner(conn).await;
+    let restore = conn.execute("PRAGMA foreign_keys = ON", ()).await;
+    res?;
+    restore?;
+    Ok(())
+}
+
+async fn initialize_fcra_underwriting_schema_tables_inner(conn: &Connection) -> Result<()> {
     use tracing::info;
 
-    conn.execute("PRAGMA foreign_keys = OFF", ()).await?;
     let mut validations = Vec::new();
     init_core_group(conn, &mut validations).await?;
     init_business_group(conn, &mut validations).await?;
