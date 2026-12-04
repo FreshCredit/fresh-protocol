@@ -148,8 +148,17 @@ impl FreshnessValidator {
         let age = clock.now() - last_synced_at;
         let is_fresh = age <= threshold;
         #[allow(clippy::cast_precision_loss)] // Acceptable for staleness percentage calculation
-        let staleness_percentage =
-            (age.num_seconds() as f64 / threshold.num_seconds() as f64) * 100.0;
+        let threshold_secs = threshold.num_seconds();
+        #[allow(clippy::cast_precision_loss)] // Acceptable for staleness percentage calculation
+        let staleness_percentage = if threshold_secs <= 0 {
+            if age.num_seconds() > 0 {
+                100.0
+            } else {
+                0.0
+            }
+        } else {
+            (age.num_seconds() as f64 / threshold_secs as f64) * 100.0
+        };
 
         FreshnessStatus {
             is_fresh,

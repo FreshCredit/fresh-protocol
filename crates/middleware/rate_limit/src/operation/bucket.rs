@@ -34,6 +34,9 @@ impl TokenBucket {
         }
 
         let interval_ms = self.config.refill_interval.as_millis() as f64;
+        if interval_ms <= 0.0 || !interval_ms.is_finite() {
+            return;
+        }
         let intervals = elapsed.num_milliseconds() as f64 / interval_ms;
         let tokens_to_add = intervals * f64::from(self.config.refill_rate);
 

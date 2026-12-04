@@ -134,4 +134,5 @@ unsafe_code = { level = "deny", priority = 0 }
 multiple_crate_versions = { level = "allow", priority = 1 }
 similar_names = { level = "allow", priority = 2 }
 unwrap_used = { level = "deny", priority = 30 }
+disallowed_methods = { level = "warn", priority = 31 }
 
