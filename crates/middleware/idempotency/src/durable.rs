@@ -31,7 +31,7 @@ const DEFAULT_SCOPE: &str = "http";
 /// Lazily-applied DDL for `idempotency_records`; mirrors
 /// `migrations/versioned/022_consistency_kernel.up.sql` so the store is
 /// self-initializing when the migration runner has not reached version 022.
-const CREATE_TABLE_DDL: &str = r"
+const CREATE_TABLE_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS idempotency_records (
     key         TEXT PRIMARY KEY,
     scope       TEXT NOT NULL,
@@ -40,10 +40,11 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
     response    TEXT,
     created_at  INTEGER NOT NULL DEFAULT (unixepoch()),
     completed_at INTEGER
-);
+)";
+
+const CREATE_INDEX_SQL: &str = r"
 CREATE INDEX IF NOT EXISTS idx_idempotency_records_status_created
-    ON idempotency_records (status, created_at);
-";
+    ON idempotency_records (status, created_at)";
 
 /// Errors returned by the durable idempotency store.
 #[derive(Debug, thiserror::Error)]
@@ -131,12 +132,15 @@ impl DurableIdempotencyStore {
         let conn = db
             .connect()
             .map_err(|e| DurableIdempotencyError::Store(e.to_string()))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
-            .await
-            .map_err(|e| DurableIdempotencyError::Store(e.to_string()))?;
+        // Remote Hrana/sqld handles busy_timeout server-side and rejects batch PRAGMA statements.
+        let _ = conn.execute("PRAGMA foreign_keys = ON", ()).await;
+        let _ = conn.execute("PRAGMA busy_timeout = 5000", ()).await;
         let conn = Arc::new(conn);
 
-        conn.execute_batch(CREATE_TABLE_DDL)
+        conn.execute(CREATE_TABLE_SQL, ())
+            .await
+            .map_err(|e| DurableIdempotencyError::Store(e.to_string()))?;
+        conn.execute(CREATE_INDEX_SQL, ())
             .await
             .map_err(|e| DurableIdempotencyError::Store(e.to_string()))?;
 
