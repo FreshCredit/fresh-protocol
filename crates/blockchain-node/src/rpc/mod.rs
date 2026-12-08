@@ -293,7 +293,10 @@ mod tests {
             client: Arc::new(RwLock::new(None)),
             substrate_url: "ws://127.0.0.1:9944".to_string(),
             nomt_sidecar_url: None,
-            http_client: reqwest::Client::new(),
+            http_client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap(),
             connection_status: Arc::new(RwLock::new(ConnectionStatus::Disconnected)),
         };
         let app = create_app(state);

@@ -40,11 +40,15 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
 
     // Initialize state with no client connection
     let connection_status = Arc::new(RwLock::new(ConnectionStatus::Initializing));
+    let http_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
     let state = AppState {
         client: Arc::new(RwLock::new(None)),
         substrate_url: cli.substrate_url.clone(),
         nomt_sidecar_url: cli.nomt_sidecar_url,
-        http_client: reqwest::Client::new(),
+        http_client,
         connection_status: connection_status.clone(),
     };
 

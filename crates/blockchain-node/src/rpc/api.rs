@@ -404,7 +404,7 @@ pub(super) async fn anchor_hash(
     let nomt_type = req.report_type.clone();
     let nomt_url = state.nomt_sidecar_url.clone();
     let nomt_client = state.http_client.clone();
-    let store_via_nomt = move || {
+    let store_via_nomt = std::sync::Arc::new(move || {
         // Never echo a NOMT Merkle root anchor back into nomt-sidecar /store (prevents recursive mutation loop)
         if nomt_type.eq_ignore_ascii_case("nomt_root") {
             return;
@@ -418,21 +418,28 @@ pub(super) async fn anchor_hash(
                 bytes.clone(),
             );
         }
-    };
-    match client.create_hash(create_request).await {
-        Ok(result) => {
-            store_via_nomt();
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "success": true,
-                    "hash": result.hash,
-                    "block_number": result.block_number
-                })),
-            )
-                .into_response()
+    });
+    let client_cloned = client.clone();
+    drop(client_guard);
+    let store_primary = std::sync::Arc::clone(&store_via_nomt);
+    let anchor_task = tokio::spawn(async move {
+        let res = client_cloned.create_hash(create_request).await;
+        if res.is_ok() {
+            store_primary();
         }
-        Err(e) => {
+        res
+    });
+    match anchor_task.await {
+        Ok(Ok(result)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "hash": result.hash,
+                "block_number": result.block_number
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => {
             let error_str = e.to_string();
             if error_str.contains("connection closed")
                 || error_str.contains("background task")
@@ -440,18 +447,27 @@ pub(super) async fn anchor_hash(
                 || error_str.contains("closed")
             {
                 info!("anchor_hash detected connection error, attempting reconnect...");
-                drop(client_guard);
                 if try_reconnect(&state).await.is_ok() {
                     info!("Reconnect successful, retrying anchor_hash...");
                     let retry_guard = state.client.read().await;
                     if let Some(ref retry_client) = *retry_guard {
+                        let retry_client = retry_client.clone();
+                        drop(retry_guard);
                         let retry_request = CreateHashRequest {
                             user_id: req.user_id,
                             report_type: req.report_type,
                             report_data: serde_json::json!(req.report_data),
                         };
-                        if let Ok(result) = retry_client.create_hash(retry_request).await {
-                            store_via_nomt();
+                        let store_retry = std::sync::Arc::clone(&store_via_nomt);
+                        if let Ok(Ok(result)) = tokio::spawn(async move {
+                            let res = retry_client.create_hash(retry_request).await;
+                            if res.is_ok() {
+                                store_retry();
+                            }
+                            res
+                        })
+                        .await
+                        {
                             return (
                                 StatusCode::OK,
                                 Json(serde_json::json!({
@@ -468,6 +484,17 @@ pub(super) async fn anchor_hash(
             error!(error = %error_str, "Failed to anchor hash");
             (
                 StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": "Failed to anchor hash"
+                })),
+            )
+                .into_response()
+        }
+        Err(join_err) => {
+            error!(error = %join_err, "Anchor background task panicked");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
                     "success": false,
                     "error": "Failed to anchor hash"

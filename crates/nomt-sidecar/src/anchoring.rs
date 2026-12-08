@@ -76,6 +76,8 @@ pub struct AnchoringService {
 impl AnchoringService {
     /// Create a new anchoring service
     pub fn new(config: AnchoringConfig) -> Self {
+        #[allow(clippy::disallowed_methods)]
+        // Fallback only runs if bounded TLS client builder initialization fails; primary path enforces connect_timeout + timeout.
         let http_client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(15))

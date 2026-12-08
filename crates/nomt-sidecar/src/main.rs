@@ -298,9 +298,14 @@ fn build_anchoring_config() -> AnchoringConfig {
         .ok()
         .filter(|s| !s.is_empty());
 
+    let substrate_rpc_url = std::env::var("SUBSTRATE_RPC_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://localhost:9944".to_string());
+
     AnchoringConfig {
-        // HARDCODED_URL: Local Substrate RPC endpoint - production uses Kubernetes service DNS
-        substrate_rpc_url: "http://localhost:9944".to_string(),
+        substrate_rpc_url,
         blockchain_api_url,
         blockchain_api_key,
         anchor_interval_stores,
@@ -528,7 +533,11 @@ mod tests {
         });
 
         // Unauthenticated POST must be rejected (401)
-        let unauth_status = reqwest::Client::new()
+        let test_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let unauth_status = test_client
             .post(format!("http://{addr}/sync/store"))
             .json(&crate::types::StoreRequest {
                 user_id: "u1".to_string(),
@@ -543,7 +552,7 @@ mod tests {
 
         // Authenticated PeerSync broadcast using matching x-api-key must replicate to Pod B
         let sync_url = format!("http://{addr}/sync/store");
-        let resp = reqwest::Client::new()
+        let resp = test_client
             .post(&sync_url)
             .header("x-api-key", &expected_key)
             .json(&crate::types::StoreRequest {
@@ -621,7 +630,10 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
         let stored: crate::types::StoreResponse = client
             .post(format!("http://{addr}/store"))
             .json(&crate::types::StoreRequest {

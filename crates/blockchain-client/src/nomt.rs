@@ -53,6 +53,8 @@ impl std::fmt::Debug for NomtClient {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
+// Fallback only runs if bounded TLS client builder initialization fails; primary path enforces connect_timeout + timeout.
 fn build_bounded_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))

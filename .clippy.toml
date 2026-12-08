@@ -59,6 +59,15 @@ stack-size-threshold = 1048576
 trivial-copy-size-limit = 64
 
 
+# Compiler-enforced HTTP client timeouts across the workspace
+disallowed-methods = [
+    { path = "reqwest::Client::new", allow-invalid = true, reason = "Unbounded reqwest::Client::new() omits connect/request timeouts; use Client::builder() with explicit timeouts" },
+    { path = "reqwest::Client::default", allow-invalid = true, reason = "Unbounded reqwest::Client::default() omits connect/request timeouts; use Client::builder() with explicit timeouts" },
+    { path = "reqwest::blocking::Client::new", allow-invalid = true, reason = "Unbounded blocking reqwest::Client omits timeouts" },
+    { path = "reqwest::blocking::Client::default", allow-invalid = true, reason = "Unbounded blocking reqwest::Client omits timeouts" },
+    { path = "reqwest::blocking::Client::builder", allow-invalid = true, reason = "Use async reqwest::Client::builder() with explicit timeouts" },
+]
+
 # Workspace has many transitive dependencies pulling in different versions.
 # Deduplicating would require upstream crates to align, which is not feasible.
 # This is a known limitation of the Rust ecosystem, not a code quality issue.

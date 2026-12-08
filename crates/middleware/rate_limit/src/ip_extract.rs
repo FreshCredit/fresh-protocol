@@ -20,18 +20,61 @@ pub(crate) fn canonical_ip_bucket(ip: IpAddr) -> String {
     }
 }
 
-fn trusted_proxy_hops() -> Vec<IpAddr> {
-    std::env::var("TRUSTED_PROXY_IPS")
-        .ok()
-        .map(|raw| {
-            raw.split(',')
-                .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-                .collect()
-        })
-        .unwrap_or_default()
+#[derive(Clone, Copy, Debug)]
+enum TrustedProxySpec {
+    Exact(IpAddr),
+    V4Cidr { net: u32, mask: u32 },
 }
 
-fn xff_client_ip(req: &Request, trusted_hops: &[IpAddr]) -> Option<IpAddr> {
+impl TrustedProxySpec {
+    fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if let Some((ip_s, prefix_s)) = s.split_once('/') {
+            let IpAddr::V4(v4) = ip_s.trim().parse::<IpAddr>().ok()? else {
+                return None;
+            };
+            let prefix: u32 = prefix_s.trim().parse().ok()?;
+            if prefix > 32 {
+                return None;
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX.checked_shl(32 - prefix).unwrap_or(0)
+            };
+            Some(Self::V4Cidr {
+                net: u32::from(v4) & mask,
+                mask,
+            })
+        } else {
+            s.parse::<IpAddr>().ok().map(Self::Exact)
+        }
+    }
+
+    fn matches(self, ip: IpAddr) -> bool {
+        let normalized = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        };
+        match (self, normalized) {
+            (Self::Exact(target), other) => target == other,
+            (Self::V4Cidr { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
+            (Self::V4Cidr { .. }, IpAddr::V6(_)) => false,
+        }
+    }
+}
+
+fn trusted_proxy_hops() -> Vec<TrustedProxySpec> {
+    let mut out = Vec::new();
+    for var in ["TRUSTED_PROXY_IPS", "TRUSTED_PROXY_CIDRS"] {
+        if let Ok(raw) = std::env::var(var) {
+            out.extend(raw.split(',').filter_map(TrustedProxySpec::parse));
+        }
+    }
+    out
+}
+
+fn xff_client_ip(req: &Request, trusted_hops: &[TrustedProxySpec]) -> Option<IpAddr> {
     let raw = req.headers().get("X-Forwarded-For")?.to_str().ok()?;
     let parsed: Vec<IpAddr> = raw
         .rsplit(',')
@@ -39,7 +82,7 @@ fn xff_client_ip(req: &Request, trusted_hops: &[IpAddr]) -> Option<IpAddr> {
         .collect();
     parsed
         .iter()
-        .find(|ip| !trusted_hops.contains(ip))
+        .find(|ip| !trusted_hops.iter().any(|spec| spec.matches(**ip)))
         .or_else(|| parsed.first())
         .copied()
 }
@@ -79,4 +122,25 @@ pub(crate) fn extract_identifier(req: &Request) -> String {
 
     tracing::debug!("Could not extract client IP for rate limiting, using 'unknown'");
     "ip:unknown".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_trusted_proxy_cidr_in_xff() {
+        let specs = vec![
+            TrustedProxySpec::parse("10.42.0.0/16").expect("cidr"),
+            TrustedProxySpec::parse("127.0.0.1").expect("exact"),
+        ];
+        let req = Request::builder()
+            .header("X-Forwarded-For", "198.51.100.77, 10.42.0.190")
+            .body(axum::body::Body::empty())
+            .expect("req");
+        assert_eq!(
+            xff_client_ip(&req, &specs),
+            Some("198.51.100.77".parse().expect("ip"))
+        );
+    }
 }

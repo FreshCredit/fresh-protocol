@@ -87,6 +87,8 @@ pub struct PeerSyncService {
 impl PeerSyncService {
     /// Create a new peer sync service
     pub fn new(config: PeerSyncConfig) -> Self {
+        #[allow(clippy::disallowed_methods)]
+        // Fallback only runs if bounded TLS client builder initialization fails; primary path enforces connect_timeout + timeout.
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(5))
