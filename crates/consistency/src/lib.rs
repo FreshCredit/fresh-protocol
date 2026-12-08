@@ -381,9 +381,8 @@ impl Consistency {
                 .db
                 .connect()
                 .map_err(|e| Error::Store(format!("connect to platform database: {e}")))?;
-            conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
-                .await
-                .map_err(|e| Error::Store(format!("configure platform database pragmas: {e}")))?;
+            let _ = conn.execute("PRAGMA foreign_keys = ON", ()).await;
+            let _ = conn.execute("PRAGMA busy_timeout = 5000", ()).await;
             ensure_table(&conn, "job_leases", JOB_LEASES_DDL).await?;
             // If another task initialized concurrently, keep the existing
             // connection; `libsql::Connection` handles are cheap to clone but
@@ -442,9 +441,8 @@ pub async fn run_outbox_relay(
     let conn = db
         .connect()
         .map_err(|e| Error::Store(format!("outbox relay connect: {e}")))?;
-    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
-        .await
-        .map_err(|e| Error::Store(format!("outbox relay pragmas: {e}")))?;
+    let _ = conn.execute("PRAGMA foreign_keys = ON", ()).await;
+    let _ = conn.execute("PRAGMA busy_timeout = 5000", ()).await;
     // Self-initialize before the first poll: if the migration runner has not
     // reached version 022, create the outbox table (+ partial index) instead
     // of failing the first SELECT. Log at info when created, debug otherwise.
@@ -530,9 +528,11 @@ async fn ensure_table(conn: &libsql::Connection, table: &str, ddl: &str) -> Resu
         tracing::debug!("consistency table {table} already present");
         return Ok(());
     }
-    conn.execute_batch(ddl)
-        .await
-        .map_err(|e| Error::Store(format!("create consistency table {table}: {e}")))?;
+    for stmt in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        conn.execute(stmt, ())
+            .await
+            .map_err(|e| Error::Store(format!("create consistency table {table}: {e}")))?;
+    }
     tracing::info!(
         "created consistency table {table} (defensive bootstrap; migration 022_consistency_kernel not applied)"
     );
