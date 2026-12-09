@@ -11,6 +11,52 @@ use crate::types::{CreateHashRequest, CreateHashResponse, GetHashResponse, Verif
 
 // TAG: surface=blockchain owner=blockchain-team rule=BLOCKCHAIN-001
 impl BlockchainClient {
+    /// Check whether `(signer, report_id)` is already anchored on-chain.
+    /// Returns `Ok(Some(block_number))` when the stored hash matches `expected_hash`,
+    /// `Ok(None)` when absent, and `Err` (`ReportAlreadyAnchoredConflict`) when
+    /// `report_id` is already anchored with a different hash.
+    async fn lookup_existing_anchored(
+        &self,
+        signer_account_id: subxt::utils::AccountId32,
+        report_id: [u8; 32],
+        expected_hash: [u8; 32],
+    ) -> Result<Option<u64>> {
+        let at = self.api.at_current_block().await?;
+        let Some(stored) = at
+            .storage()
+            .try_fetch(
+                &crate::freshcredit_runtime::storage()
+                    .fresh_credit()
+                    .report_hashes(),
+                (signer_account_id, report_id),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let stored_hash = stored.decode()?;
+        if stored_hash != expected_hash {
+            anyhow::bail!(
+                "ReportAlreadyAnchoredConflict: report_id {} already anchored with different hash",
+                hex::encode(report_id)
+            );
+        }
+        let block_number = match at
+            .storage()
+            .try_fetch(
+                &crate::freshcredit_runtime::storage()
+                    .fresh_credit()
+                    .report_metadata_store(),
+                (signer_account_id, report_id),
+            )
+            .await?
+        {
+            Some(m) => u64::from(m.decode()?.anchored_at),
+            None => 0,
+        };
+        Ok(Some(block_number))
+    }
+
     /// Create a new hash on the blockchain
     /// # Errors
     ///
@@ -30,6 +76,25 @@ impl BlockchainClient {
 
         // Generate report_id
         let report_id = generate_report_id(&request.user_id, &request.report_type, &data_hash_hex);
+        let signer_account_id = self.get_signer_account_id();
+
+        if let Some(block_number) = self
+            .lookup_existing_anchored(signer_account_id, report_id, hash_bytes)
+            .await?
+        {
+            info!(
+                block_number,
+                "Report hash already anchored on-chain; returning idempotent receipt"
+            );
+            return Ok(CreateHashResponse {
+                id: hex::encode(report_id),
+                user_id: request.user_id,
+                report_type: request.report_type,
+                hash: data_hash_hex,
+                block_number,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+            });
+        }
 
         // Convert report type
         let report_type = ReportType::parse(&request.report_type);
@@ -64,15 +129,33 @@ impl BlockchainClient {
         })?
         .map_err(|e| anyhow::anyhow!("Transaction finalization failed: {e}"))?;
         let finalized_hash = in_block.block_hash();
-        let events = in_block
-            .wait_for_success()
-            .await
-            .map_err(|e| anyhow::anyhow!("Transaction failed: {e}"))?;
-
-        // Resolve block number directly from the finalized block hash (not the unfinalized best tip!)
-        let _tx_hash = events.extrinsic_hash();
-        let header = self.rpc.chain_get_header(Some(finalized_hash)).await?;
-        let block_number = header.map_or(0, |h| h.number);
+        let block_number = match in_block.wait_for_success().await {
+            Ok(events) => {
+                // Resolve block number directly from the finalized block hash (not the unfinalized best tip!)
+                let _tx_hash = events.extrinsic_hash();
+                let header = self.rpc.chain_get_header(Some(finalized_hash)).await?;
+                header.map_or(0, |h| h.number)
+            }
+            Err(e) => {
+                let err_msg = e.to_string();
+                if err_msg.contains("ReportAlreadyAnchored") {
+                    if let Some(block_number) = self
+                        .lookup_existing_anchored(signer_account_id, report_id, hash_bytes)
+                        .await?
+                    {
+                        info!(
+                            block_number,
+                            "Concurrent anchor hit ReportAlreadyAnchored; returning idempotent receipt"
+                        );
+                        block_number
+                    } else {
+                        return Err(anyhow::anyhow!("Transaction failed: {err_msg}"));
+                    }
+                } else {
+                    return Err(anyhow::anyhow!("Transaction failed: {err_msg}"));
+                }
+            }
+        };
 
         info!("Successfully anchored hash at block {}", block_number);
 

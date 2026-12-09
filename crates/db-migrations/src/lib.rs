@@ -244,16 +244,9 @@ impl MigrationRunner {
         // TAG: surface=database owner=platform-team rule=GENERAL-001
         let tx = self.connection.transaction().await?;
 
-        // Execute the up SQL (may contain multiple statements).
-        // Full-line `--` comments are removed BEFORE splitting on `;`:
-        // libsql rejects comment-only chunks ("no SQL statement provided")
-        // and comments may themselves contain semicolons.
-        let up_sql = remove_comment_lines(&migration.up_sql);
-        for statement in up_sql.split(';') {
-            let statement = statement.trim();
-            if !statement.is_empty() {
-                Self::execute_statement_idempotent(&tx, statement).await?;
-            }
+        // Execute the up SQL (may contain multiple statements, including CREATE TRIGGER ... BEGIN ... END).
+        for statement in split_sql_statements(&migration.up_sql) {
+            Self::execute_statement_idempotent(&tx, &statement).await?;
         }
 
         // Record the migration
@@ -322,13 +315,9 @@ impl MigrationRunner {
         // Begin transaction for atomic rollback
         let tx = self.connection.transaction().await?;
 
-        // Execute the down SQL (same comment handling as apply_migration)
-        let down_sql_clean = remove_comment_lines(down_sql);
-        for statement in down_sql_clean.split(';') {
-            let statement = statement.trim();
-            if !statement.is_empty() {
-                tx.execute(statement, ()).await?;
-            }
+        // Execute the down SQL (same trigger-safe statement splitting as apply_migration)
+        for statement in split_sql_statements(down_sql) {
+            tx.execute(&statement, ()).await?;
         }
 
         // Remove the migration record
@@ -499,22 +488,144 @@ fn compute_checksum(sql: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Remove full-line `--` comments (and blank lines) from SQL content.
-///
-/// Done before splitting on `;` because (a) libsql rejects chunks that
-/// contain only comments with "no SQL statement provided" and (b) comment
-/// text may itself contain semicolons, which would otherwise split a
-/// comment into an executable-looking fragment. Only whole lines whose
-/// first non-whitespace characters are `--` are removed; SQL lines with
-/// trailing inline content are kept intact.
-fn remove_comment_lines(sql: &str) -> String {
-    sql.lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.is_empty() && !trimmed.starts_with("--")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+/// Split SQL script text into top-level executable statements while preserving
+/// string literals, quoted identifiers, comments, and `CREATE TRIGGER ... BEGIN ... END;` blocks.
+#[must_use]
+pub fn split_sql_statements(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut stmts = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0_usize;
+    let mut saw_create = false;
+    let mut saw_trigger_header = false;
+    let mut begin_end_depth = 0_usize;
+    let mut word = String::new();
+
+    let flush_word = |w: &mut String,
+                      saw_create: &mut bool,
+                      saw_trigger_header: &mut bool,
+                      depth: &mut usize| {
+        if w.is_empty() {
+            return;
+        }
+        if w.eq_ignore_ascii_case("CREATE") {
+            *saw_create = true;
+            *saw_trigger_header = false;
+        } else if *saw_create
+            && (w.eq_ignore_ascii_case("TEMP") || w.eq_ignore_ascii_case("TEMPORARY"))
+        {
+            // Keep saw_create true before TRIGGER
+        } else if *saw_create && w.eq_ignore_ascii_case("TRIGGER") {
+            *saw_create = false;
+            *saw_trigger_header = true;
+        } else {
+            *saw_create = false;
+            if *saw_trigger_header && w.eq_ignore_ascii_case("BEGIN") {
+                *depth += 1;
+                *saw_trigger_header = false;
+            } else if *depth > 0 && w.eq_ignore_ascii_case("CASE") {
+                *depth += 1;
+            } else if *depth > 0 && w.eq_ignore_ascii_case("END") {
+                *depth -= 1;
+            }
+        }
+        w.clear();
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment: -- ... \n
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            flush_word(
+                &mut word,
+                &mut saw_create,
+                &mut saw_trigger_header,
+                &mut begin_end_depth,
+            );
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if !buf.ends_with('\n') && !buf.is_empty() {
+                buf.push('\n');
+            }
+            continue;
+        }
+        // Block comment: /* ... */
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            flush_word(
+                &mut word,
+                &mut saw_create,
+                &mut saw_trigger_header,
+                &mut begin_end_depth,
+            );
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            if !buf.ends_with(char::is_whitespace) && !buf.is_empty() {
+                buf.push(' ');
+            }
+            continue;
+        }
+        // Quoted literal / identifier
+        if b == b'\'' || b == b'"' || b == b'`' || b == b'[' {
+            flush_word(
+                &mut word,
+                &mut saw_create,
+                &mut saw_trigger_header,
+                &mut begin_end_depth,
+            );
+            let close = if b == b'[' { b']' } else { b };
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == close {
+                    if close != b']' && i + 1 < bytes.len() && bytes[i + 1] == close {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            buf.push_str(&sql[start..i]);
+            continue;
+        }
+
+        let Some(ch) = sql[i..].chars().next() else {
+            break;
+        };
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            word.push(ch);
+            buf.push(ch);
+        } else {
+            flush_word(
+                &mut word,
+                &mut saw_create,
+                &mut saw_trigger_header,
+                &mut begin_end_depth,
+            );
+            if ch == ';' && begin_end_depth == 0 {
+                let stmt = buf.trim().to_string();
+                if !stmt.is_empty() {
+                    stmts.push(stmt);
+                }
+                buf.clear();
+                saw_create = false;
+                saw_trigger_header = false;
+            } else {
+                buf.push(ch);
+            }
+        }
+        i += ch.len_utf8();
+    }
+    let tail = buf.trim().to_string();
+    if !tail.is_empty() {
+        stmts.push(tail);
+    }
+    stmts
 }
 
 #[cfg(test)]
@@ -723,27 +834,54 @@ mod async_tests {
     }
 
     #[test]
-    fn test_remove_comment_lines() {
-        assert_eq!(remove_comment_lines("-- only a comment"), "");
-        assert_eq!(remove_comment_lines("\n-- c1\n-- c2\n"), "");
-        assert_eq!(
-            remove_comment_lines("-- header\nCREATE TABLE t (id INT);"),
-            "CREATE TABLE t (id INT);"
+    fn test_split_sql_statements_preserves_triggers_comments_and_quotes() {
+        assert!(split_sql_statements("-- only a comment").is_empty());
+        assert!(split_sql_statements("\n-- c1\n-- c2\n").is_empty());
+        let stmts = split_sql_statements(
+            "-- scoped to one user; it is stored\n\
+             CREATE TABLE t (id INT, note TEXT DEFAULT 'a;b');\n\
+             CREATE TRIGGER IF NOT EXISTS trg_t_check BEFORE INSERT ON t\n\
+             FOR EACH ROW WHEN NEW.id < 0\n\
+             BEGIN SELECT RAISE(ABORT, 'neg;id'); END;\n\
+             CREATE TRIGGER trg_t_case AFTER UPDATE ON t\n\
+             BEGIN UPDATE t SET note = CASE WHEN NEW.id > 0 THEN 'ok;1' ELSE 'ok;2' END WHERE id = NEW.id; END;",
         );
-        assert_eq!(
-            remove_comment_lines("\n\n  -- indented\nSELECT 1"),
-            "SELECT 1"
-        );
-        assert_eq!(remove_comment_lines("SELECT 1"), "SELECT 1");
-        // Semicolons inside comment lines must not survive to statement splitting
-        let cleaned =
-            remove_comment_lines("-- scoped to one user; it is stored\nCREATE TABLE t (id INT);");
-        let stmts: Vec<&str> = cleaned
-            .split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        assert_eq!(stmts, vec!["CREATE TABLE t (id INT)"]);
+        assert_eq!(stmts.len(), 3);
+        assert!(stmts[0].starts_with("CREATE TABLE t"));
+        assert!(stmts[0].contains("'a;b'"));
+        assert!(stmts[1].contains("CREATE TRIGGER IF NOT EXISTS trg_t_check"));
+        assert!(stmts[1].ends_with("END"));
+        assert!(stmts[2].contains("CREATE TRIGGER trg_t_case"));
+        assert!(stmts[2].contains("CASE WHEN"));
+        assert!(stmts[2].ends_with("END"));
+    }
+
+    #[tokio::test]
+    async fn test_apply_migration_executes_create_trigger_with_inner_semicolon() {
+        let runner = in_memory_runner().await.unwrap();
+        runner.ensure_migrations_table().await.unwrap();
+        let up = "CREATE TABLE dp_t (v REAL NOT NULL);\n\
+                  CREATE TRIGGER IF NOT EXISTS trg_dp_t_pos BEFORE INSERT ON dp_t\n\
+                  FOR EACH ROW WHEN NEW.v < 0.0\n\
+                  BEGIN SELECT RAISE(ABORT, 'negative'); END;";
+        let migration = Migration {
+            version: 43,
+            name: "trigger_test".to_string(),
+            up_sql: up.to_string(),
+            down_sql: None,
+            checksum: compute_checksum(up),
+        };
+        runner.apply_migration(&migration).await.unwrap();
+        assert!(runner
+            .connection
+            .execute("INSERT INTO dp_t (v) VALUES (-1.0)", ())
+            .await
+            .is_err());
+        runner
+            .connection
+            .execute("INSERT INTO dp_t (v) VALUES (1.5)", ())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

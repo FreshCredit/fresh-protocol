@@ -105,10 +105,21 @@ impl DatabaseConnection for RemoteConnection {
 
     async fn execute_batch(&self, sql: &str) -> anyhow::Result<()> {
         let pooled = self.acquire_pooled()?;
+        let stmts = split_remote_sql_statements(sql);
         pooled
-            .run_with_reconnect(|conn| async move {
-                let _ = conn.execute_batch(sql).await?;
-                Ok(())
+            .run_with_reconnect(|conn| {
+                let stmts = stmts.clone();
+                async move {
+                    for stmt in stmts {
+                        let upper = stmt.trim_start().to_ascii_uppercase();
+                        if upper.starts_with("PRAGMA ") {
+                            let _ = conn.execute(&stmt, ()).await;
+                        } else {
+                            let _ = conn.execute(&stmt, ()).await?;
+                        }
+                    }
+                    Ok(())
+                }
             })
             .await?;
         Ok(())
@@ -148,4 +159,125 @@ impl DatabaseConnection for RemoteConnection {
     fn connection_mode(&self) -> ConnectionMode {
         ConnectionMode::DirectRemote
     }
+}
+
+fn split_remote_sql_statements(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut stmts = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0_usize;
+    let mut saw_create = false;
+    let mut saw_trigger_header = false;
+    let mut depth = 0_usize;
+    let mut word = String::new();
+
+    let flush_word = |w: &mut String, sc: &mut bool, sth: &mut bool, d: &mut usize| {
+        if w.is_empty() {
+            return;
+        }
+        if w.eq_ignore_ascii_case("CREATE") {
+            *sc = true;
+            *sth = false;
+        } else if *sc && (w.eq_ignore_ascii_case("TEMP") || w.eq_ignore_ascii_case("TEMPORARY")) {
+        } else if *sc && w.eq_ignore_ascii_case("TRIGGER") {
+            *sc = false;
+            *sth = true;
+        } else {
+            *sc = false;
+            if *sth && w.eq_ignore_ascii_case("BEGIN") {
+                *d += 1;
+                *sth = false;
+            } else if *d > 0 && w.eq_ignore_ascii_case("CASE") {
+                *d += 1;
+            } else if *d > 0 && w.eq_ignore_ascii_case("END") {
+                *d -= 1;
+            }
+        }
+        w.clear();
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            flush_word(
+                &mut word,
+                &mut saw_create,
+                &mut saw_trigger_header,
+                &mut depth,
+            );
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            flush_word(
+                &mut word,
+                &mut saw_create,
+                &mut saw_trigger_header,
+                &mut depth,
+            );
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' || b == b'[' {
+            flush_word(
+                &mut word,
+                &mut saw_create,
+                &mut saw_trigger_header,
+                &mut depth,
+            );
+            let close = if b == b'[' { b']' } else { b };
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == close {
+                    if close != b']' && i + 1 < bytes.len() && bytes[i + 1] == close {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            buf.push_str(&sql[start..i]);
+            continue;
+        }
+        let Some(ch) = sql[i..].chars().next() else {
+            break;
+        };
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            word.push(ch);
+            buf.push(ch);
+        } else {
+            flush_word(
+                &mut word,
+                &mut saw_create,
+                &mut saw_trigger_header,
+                &mut depth,
+            );
+            if ch == ';' && depth == 0 {
+                let s = buf.trim().to_string();
+                if !s.is_empty() {
+                    stmts.push(s);
+                }
+                buf.clear();
+                saw_create = false;
+                saw_trigger_header = false;
+            } else {
+                buf.push(ch);
+            }
+        }
+        i += ch.len_utf8();
+    }
+    let tail = buf.trim().to_string();
+    if !tail.is_empty() {
+        stmts.push(tail);
+    }
+    stmts
 }
