@@ -33,8 +33,27 @@ fn now_epoch_ms() -> u64 {
 /// "stream not found", "stream closed", and any other Hrana-protocol error.
 #[must_use]
 pub fn is_hrana_stream_error(err: &libsql::Error) -> bool {
-    let msg = err.to_string().to_lowercase();
-    msg.contains("stream not found") || msg.contains("stream closed") || msg.contains("hrana")
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("stream error:")
+        || msg.contains("error at step ")
+        || msg.contains("sqlite error")
+        || msg.contains("sqlite_")
+        || msg.contains("constraint failed")
+        || msg.contains("duplicate column")
+        || msg.contains("syntax error")
+        || msg.contains("unsupported statement")
+        || msg.contains("no such table")
+        || msg.contains("no such column")
+    {
+        return false;
+    }
+    msg.contains("stream not found")
+        || msg.contains("stream closed")
+        || msg.contains("invalid stream")
+        || msg.contains("cursor stream ended prematurely")
+        || msg.contains("baton")
+        || msg.contains("http error:")
+        || (msg.contains("api error:") && (msg.contains("400") || msg.contains("404")))
 }
 
 /// A `libsql::Connection` that transparently rebuilds itself and retries once
@@ -167,8 +186,8 @@ impl ReconnectingConnection {
             )
         })?;
         let fresh = db.connect()?;
-        // Re-apply connection-scoped SQLite busy_timeout after reconnect so WAL retries survive Hrana/local rebuilds
-        let _ = fresh.execute_batch("PRAGMA busy_timeout = 5000;").await;
+        // Re-apply connection-scoped SQLite busy_timeout after reconnect so WAL retries survive local rebuilds
+        let _ = fresh.execute("PRAGMA busy_timeout = 5000", ()).await;
         *self.connection.write().await = fresh;
         self.last_used_ms.store(now_epoch_ms(), Ordering::Release);
         info!("libSQL client reconnected after expired Hrana stream");
@@ -325,9 +344,10 @@ mod tests {
     #[test]
     fn detects_hrana_stream_errors() {
         for msg in [
-            "Hrana: `404 Not Found`: stream not found",
-            "stream closed by server",
-            "hrana websocket error: io error",
+            "Hrana: `api error: `status=404 Not Found, body=stream not found``",
+            "Hrana: `stream closed: `server closed stream``",
+            "Hrana: `http error: `connection reset``",
+            "Hrana: `api error: `status=400 Bad Request, body=invalid baton``",
         ] {
             let err = libsql::Error::ConnectionFailed(msg.to_string());
             assert!(is_hrana_stream_error(&err), "expected match: {msg}");
@@ -340,10 +360,31 @@ mod tests {
             "no such table: users",
             "UNIQUE constraint failed",
             "syntax error",
+            "Hrana: `stream error: `Error { message: \"SQLite error: duplicate column name: score_overall\", code: \"SQLITE_UNKNOWN\" }``",
+            "Hrana: `stream error: `Error { message: \"SQLite error: UNIQUE constraint failed: users.email\", code: \"SQLITE_CONSTRAINT_UNIQUE\" }``",
+            "Hrana: `cursor error: `error at step 0: SQLite error: no such table: foo``",
         ] {
             let err = libsql::Error::ConnectionFailed(msg.to_string());
             assert!(!is_hrana_stream_error(&err), "unexpected match: {msg}");
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_stream_error_is_not_retried() {
+        let conn = in_memory().await;
+        let attempts = AtomicUsize::new(0);
+        let result = conn
+            .run_with_reconnect(|_conn| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err::<(), libsql::Error>(libsql::Error::ConnectionFailed(
+                        "Hrana: `stream error: `Error { message: \"SQLite error: UNIQUE constraint failed\", code: \"SQLITE_CONSTRAINT_UNIQUE\" }``".to_string(),
+                    ))
+                }
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
