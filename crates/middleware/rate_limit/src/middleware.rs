@@ -659,5 +659,57 @@ mod tests {
         assert!(!is_auth_endpoint(&get, "/api/users"));
         assert!(!is_auth_endpoint(&get, "/api/transactions"));
     }
+
+    #[tokio::test]
+    async fn test_live_tcp_listener_connect_info_enforces_rate_limit() {
+        use axum::{routing::get, Router};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let layer = RateLimitLayer::new(RateLimitConfig {
+            max_requests: 2,
+            window_duration: std::time::Duration::from_secs(60),
+            include_headers: true,
+        });
+        let app = Router::new()
+            .route("/api/ping", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(move |req, next| {
+                let layer = layer.clone();
+                async move { layer.handle(req, next).await }
+            }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let mut statuses = Vec::new();
+        for _ in 0..3 {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(
+                    b"GET /api/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            let line = String::from_utf8_lossy(&buf)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            statuses.push(line);
+        }
+        server.abort();
+
+        assert!(statuses[0].starts_with("HTTP/1.1 200"), "{:?}", statuses);
+        assert!(statuses[1].starts_with("HTTP/1.1 429"), "{:?}", statuses);
+        assert!(statuses[2].starts_with("HTTP/1.1 429"), "{:?}", statuses);
+    }
     // TAG: surface=security owner=security-team rule=SEC-001
 }

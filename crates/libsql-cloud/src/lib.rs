@@ -45,9 +45,13 @@ impl CloudClient {
     pub async fn new(database_url: &str, auth_token: &str) -> Result<Self> {
         info!("Creating cloud LibSQL client for Turso");
 
-        let db = libsql::Builder::new_remote(database_url.to_string(), auth_token.to_string())
-            .build()
-            .await?;
+        let (base_url, namespace) =
+            freshcredit_libsql_common::cached_factory::try_split_sqld_namespace_url(database_url)?;
+        let mut builder = libsql::Builder::new_remote(base_url, auth_token.to_string());
+        if let Some(ns) = namespace {
+            builder = builder.namespace(ns);
+        }
+        let db = builder.build().await?;
 
         Ok(Self {
             connection: ReconnectingConnection::connect(Arc::new(db))?,

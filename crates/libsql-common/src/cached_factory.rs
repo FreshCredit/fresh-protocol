@@ -158,6 +158,85 @@ pub type OpenConnector = Arc<
         + Sync,
 >;
 
+fn is_valid_sqld_namespace_slug(ns: &str) -> bool {
+    !ns.is_empty()
+        && ns.len() <= 63
+        && !ns.starts_with('-')
+        && !ns.ends_with('-')
+        && ns
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Split and validate a remote libSQL URL (`<base>/v1/namespaces/<ns>[/v{2,3}/pipeline]`),
+/// rejecting admin port `:8081`, `@` userinfo smuggling, traversal tokens, and invalid slugs.
+///
+/// # Errors
+///
+/// Returns an error if the URL targets admin port `:8081`, contains credentials/traversal,
+/// or specifies an invalid namespace or trailing path past `/v1/namespaces/<ns>`.
+pub fn try_split_sqld_namespace_url(raw_url: &str) -> anyhow::Result<(String, Option<String>)> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("empty remote libSQL URL");
+    }
+    if trimmed.contains('@')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains('%')
+    {
+        anyhow::bail!("unsafe credentials or path sequence in libSQL URL");
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, r)| r);
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.ends_with(":8081") {
+        anyhow::bail!("refusing admin port :8081 for remote libSQL query endpoint");
+    }
+    if let Some((prefix, rest)) = trimmed.split_once("/v1/namespaces/") {
+        let mut parts = rest.split('/').filter(|s| !s.is_empty());
+        let ns_slug = parts
+            .next()
+            .map(|s| s.split('?').next().unwrap_or(s).trim())
+            .filter(|s| is_valid_sqld_namespace_slug(s))
+            .ok_or_else(|| anyhow::anyhow!("invalid sqld namespace slug in URL"))?;
+        let tail: Vec<&str> = parts
+            .map(|s| s.split('?').next().unwrap_or(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !matches!(
+            tail.as_slice(),
+            [] | ["v2", "pipeline"] | ["v3", "pipeline"]
+        ) {
+            anyhow::bail!("unexpected path segments after sqld namespace");
+        }
+        return Ok((
+            prefix.trim_end_matches('/').to_string(),
+            Some(ns_slug.to_string()),
+        ));
+    }
+    if let Some(host_part) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let host = host_part.split(['/', ':', '?']).next().unwrap_or_default();
+        if host.ends_with(".run.app") {
+            return Ok((
+                trimmed.trim_end_matches('/').to_string(),
+                Some("default".to_string()),
+            ));
+        }
+    }
+    Ok((trimmed.to_string(), None))
+}
+
+/// Split a remote libSQL URL of the form `<base>/v1/namespaces/<ns>[/...]` into
+/// `(<base>, Some(<ns>))` so `libsql::Builder::new_remote` hits `POST /v3/pipeline`
+/// with the `x-namespace` header required by `sqld`.
+#[must_use]
+pub fn split_sqld_namespace_url(raw_url: &str) -> (String, Option<String>) {
+    try_split_sqld_namespace_url(raw_url).unwrap_or_else(|_| (String::new(), None))
+}
+
 /// Open a remote libSQL database over HTTPS with centralized retry logic.
 ///
 /// This is the SINGLE open path shared by every consumer: the cached factory's
@@ -177,13 +256,20 @@ pub async fn open_remote_database(
     auth_token: &str,
     retry_config: &RetryConfig,
 ) -> anyhow::Result<Database> {
-    let url = database_url.to_string();
+    let (url, namespace) = try_split_sqld_namespace_url(database_url)?;
     let token = auth_token.to_string();
 
     with_retry(retry_config, move || {
         let url = url.clone();
+        let namespace = namespace.clone();
         let token = token.clone();
-        async move { libsql::Builder::new_remote(url, token).build().await }
+        async move {
+            let mut builder = libsql::Builder::new_remote(url, token);
+            if let Some(ns) = namespace {
+                builder = builder.namespace(ns);
+            }
+            builder.build().await
+        }
     })
     .await
     .map_err(|e| anyhow::anyhow!("Failed to create connection: {e}"))
@@ -802,5 +888,47 @@ mod tests {
             .unwrap();
         assert_eq!(opens.load(Ordering::SeqCst), 2);
         assert!(!Arc::ptr_eq(&before, &after));
+    }
+
+    #[test]
+    fn test_try_split_sqld_namespace_url_validates_slug_port_and_paths() {
+        assert_eq!(
+            try_split_sqld_namespace_url(
+                "https://libsql.freshcredit.com/v1/namespaces/user-abc-123/v3/pipeline"
+            )
+            .unwrap(),
+            (
+                "https://libsql.freshcredit.com".to_string(),
+                Some("user-abc-123".to_string())
+            )
+        );
+        assert!(try_split_sqld_namespace_url(
+            "http://sqld.freshcredit-com.svc.cluster.local:8081/v1/namespaces/user-abc"
+        )
+        .is_err());
+        assert!(try_split_sqld_namespace_url(
+            "https://user:pass@libsql.freshcredit.com/v1/namespaces/user-abc"
+        )
+        .is_err());
+        assert!(try_split_sqld_namespace_url(
+            "https://libsql.freshcredit.com/v1/namespaces/user-abc/extra"
+        )
+        .is_err());
+        assert!(try_split_sqld_namespace_url(
+            "https://libsql.freshcredit.com/v1/namespaces/../admin"
+        )
+        .is_err());
+        assert_eq!(
+            try_split_sqld_namespace_url("https://freshcredit-libsql-u54ctzhggq-uc.a.run.app")
+                .unwrap(),
+            (
+                "https://freshcredit-libsql-u54ctzhggq-uc.a.run.app".to_string(),
+                Some("default".to_string())
+            )
+        );
+        assert_eq!(
+            split_sqld_namespace_url("http://host:8081/v1/namespaces/user-abc"),
+            (String::new(), None)
+        );
     }
 }
